@@ -4,6 +4,8 @@
 #include <StringAlgorithm.hpp>
 #include <WeaselConstants.h>
 #include <WeaselUtility.h>
+#include "../WeaselUndo/WeaselUndo.h"
+#include "../WeaselStats/WeaselStats.h"
 
 #include <filesystem>
 #include <map>
@@ -271,6 +273,20 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
   RimeSessionId session_id = to_session_id(ipc_id);
   Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
                                        expand_ibus_modifier(keyEvent.mask));
+  // 输入统计（A1 修正）：ascii 透传的英文/数字/英文标点，Rime 在 ascii_mode 下不 commit，
+  // 故 get_commit 路径（_Respond）收不到；此处捕获 Rime 未处理（原样上屏）的可打印字符。
+  // keyEvent.keycode 已由 TSF 经 ToUnicodeEx 转成真实字符码点（含 Shift 大小写，见 KeyEvent.cpp）。
+  // 仅统计 keydown 且无 Ctrl/Alt 修饰；中文组码键 handled==TRUE 不进此分支，与 get_commit 路径不重叠。
+  if (!handled && !(keyEvent.mask & (ibus::RELEASE_MASK |
+                                      ibus::CONTROL_MASK |
+                                      ibus::ALT_MASK))) {
+    UINT c = keyEvent.keycode;
+    if (c >= 0x20 && c <= 0x7E) {  // 可打印 ascii（含空格）：英文/数字/英文标点
+      WeaselStats::instance().Add(std::wstring(1, static_cast<wchar_t>(c)));
+    } else if (c == ibus::Keycode::BackSpace) {  // A7：已上屏后退格 = 更正 1 字符（composing 时 Rime 吃退格，handled=TRUE 不进此分支）
+      WeaselStats::instance().Correct(1);
+    }
+  }
   // vim_mode when keydown only
   if (!handled && !(keyEvent.mask & ibus::Modifier::RELEASE_MASK)) {
     bool isVimBackInCommandMode =
@@ -751,6 +767,10 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
     actions.push_back("commit");
     std::wstring commit_text_w = escape_string(u8tow(commit.text));
     body.append(L"commit=").append(commit_text_w).append(L"\n");
+    // 撤回功能第一步：记录上屏字符数（不区分中/英/数/符，全部压栈；读的是原始 commit.text 长度）
+    WeaselUndo::instance().Record(u8tow(commit.text));
+    // 输入统计（A1 起）：记录上屏字符数到统计栈（复用同一落点）
+    WeaselStats::instance().Add(u8tow(commit.text));
     rime_api->free_commit(&commit);
   }
 

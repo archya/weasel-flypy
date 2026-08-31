@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <thread>
 #include <winsparkle.h>
 
 #include "WeaselTrayIcon.h"
@@ -33,19 +34,25 @@ class WeaselServerApp {
                                     SW_SHOWNORMAL) > 32;
   }
 
+  // 在 detached 线程弹模态信息框，并临时把本线程输入队列附加到前台线程，
+  // 使 MessageBoxW 内部的 SetForegroundWindow 能成功 → 弹窗自动置前并获得焦点，
+  // 无需用户去任务栏点出来。AttachThreadInput 失败只是退回"在后台"，不会更糟；
+  // MessageBoxW 返回后必定 Attach(FALSE) 解除，无附加残留、无句柄/线程泄漏。
+  static void ShowInfoBoxInForeground(const std::wstring& text,
+                                      const std::wstring& caption) {
+    std::thread([text, caption]() {
+      HWND fg = ::GetForegroundWindow();
+      DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+      DWORD myTid = GetCurrentThreadId();
+      if (fgTid && fgTid != myTid) AttachThreadInput(myTid, fgTid, TRUE);
+      ::MessageBoxW(NULL, text.c_str(), caption.c_str(), MB_OK | MB_ICONINFORMATION);
+      if (fgTid && fgTid != myTid) AttachThreadInput(myTid, fgTid, FALSE);
+    }).detach();
+  }
+
   static bool check_update() {
-    // when checked manually, show testing versions too
-    std::string feed_url = GetCustomResource("ManualUpdateFeedURL", "APPCAST");
-    std::wstring channel{};
-    auto ret = RegGetStringValue(HKEY_CURRENT_USER, L"Software\\Rime\\Weasel",
-                                 L"UpdateChannel", channel);
-    if (!ret && channel == L"testing") {
-      feed_url = GetCustomResource("TestingManualUpdateFeedURL", "APPCAST");
-    }
-    if (!feed_url.empty()) {
-      win_sparkle_set_appcast_url(feed_url.c_str());
-    }
-    win_sparkle_check_update_with_ui();
+    // [network disabled] 网络功能已禁用，手动"检查更新"仅弹窗提示，不再联网
+    ShowInfoBoxInForeground(L"网络功能已禁用", L"小狼毫");
     return true;
   }
 
