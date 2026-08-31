@@ -1,0 +1,14 @@
+# Weasel / RIME 提交信息规范（Conventional Commits）
+#
+# 格式：<type>(<scope>): <subject>
+#   type:  feat | fix | docs | style | refactor | perf | test | build | ci | chore
+#   scope: 模块名，如 WeaselServer | WeaselSetup | WeaselTSF | WeaselUI | WeaselIPC | build | deps
+#
+# 示例：
+#   fix(WeaselServer): avoid tray refresh blocking IPC pipe
+#   feat(WeaselUI): add per-app schema switcher
+#
+# 规则：
+#   - 首行（subject）不超过 72 字符，使用祈使句、小写开头、不加句号
+#   - 空一行后用正文解释「为什么」而非「怎么做」
+#   - 需要关联 issue 时在末尾加：Closes #123  /  Fixes rime/weasel#456
