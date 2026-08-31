@@ -1,4 +1,4 @@
-#include "stdafx.h"
+﻿#include "stdafx.h"
 #include "WeaselTSF.h"
 #include "EditSession.h"
 #include "ResponseParser.h"
@@ -227,21 +227,70 @@ BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext) {
   return SUCCEEDED(hr);
 }
 
-void WeaselTSF::_SetCompositionPosition(const RECT& rc) {
-  /* Test if rect is valid.
-   * If it is invalid during CUAS test, we need to apply CUAS workaround */
-  if (!_fCUASWorkaroundTested) {
-    _fCUASWorkaroundTested = TRUE;
-    if (rc.top == rc.bottom) {
-      _fCUASWorkaroundEnabled = TRUE;
-      return;
-    }
+void WeaselTSF::_CacheCaretRect(TfEditCookie ec, com_ptr<ITfContext> pContext) {
+  if (pContext == nullptr || _IsComposing())
+    return;
+  com_ptr<ITfContextView> pContextView;
+  if (pContext->GetActiveView(&pContextView) != S_OK)
+    return;
+  TF_SELECTION sel = {0};
+  ULONG nSel = 0;
+  if (pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &nSel) != S_OK)
+    return;
+  RECT rc = {0};
+  BOOL fClipped = FALSE;
+  if (pContextView->GetTextExt(ec, sel.range, &rc, &fClipped) == S_OK &&
+      rc.top != rc.bottom && (rc.left != 0 || rc.top != 0)) {
+    _lastCaretRect = rc;
   }
-  RECT _rc;
-  _rc.left = _rc.right = rc.left;
-  _rc.top = _rc.bottom = rc.bottom;
+  sel.range->Release();
+}
+
+void WeaselTSF::_SetCompositionPosition(const RECT& rc) {
+  // On CUAS hosts (e.g. LibreOffice Writer) GetTextExt returns a degenerate
+  // zero-height rectangle for the composition anchor during the first
+  // keystrokes. While we have not yet placed the candidate window for this
+  // composition (_fCompPosPlaced == FALSE), fall back to the last known valid
+  // caret rect so the window opens at the cursor. Once placed, ignore further
+  // degenerate frames -- a valid rect (from the synchronous SEED2 read or a
+  // later update) has already taken over, and re-applying _lastCaretRect here
+  // would overwrite a correct position with a stale one (the pre-Enter /
+  // pre-move spot), which is exactly the "stuck at the old line" bug.
+  if (rc.top == rc.bottom) {
+    _fCUASWorkaroundEnabled = TRUE;
+    if (!_fCompPosPlaced &&
+        _lastCaretRect.top != _lastCaretRect.bottom &&
+        (_lastCaretRect.left != 0 || _lastCaretRect.top != 0)) {
+      m_client.UpdateInputPosition(_lastCaretRect);
+      _cand->UpdateInputPosition(_lastCaretRect);
+      _lastPlacedRect = _lastCaretRect;
+      _fHaveLastPlaced = TRUE;
+      _fCompPosPlaced = TRUE;
+    }
+    return;
+  }
+  // Remember every valid rect. The candidate window may not exist yet -- it is
+  // destroyed after each composition -- in which case the calls below are
+  // dropped by weasel::UI::UpdateInputPosition(), which has no
+  // pending-position cache. _ApplyPendingPosition() re-applies this rect once
+  // StartUI() has recreated the window.
+  _lastPlacedRect = rc;
+  _fHaveLastPlaced = TRUE;
   m_client.UpdateInputPosition(rc);
   _cand->UpdateInputPosition(rc);
+  _fCompPosPlaced = TRUE;
+}
+
+void WeaselTSF::_ApplyPendingPosition() {
+  // Re-apply the remembered position. Must run AFTER _StartComposition(),
+  // which synchronously calls StartUI() -> _MakeUIWindow() -> UI::Create();
+  // before that the window does not exist and the rect would be dropped.
+  if (!_fHaveLastPlaced)
+    return;
+  if (_lastPlacedRect.top == _lastPlacedRect.bottom)
+    return;
+  m_client.UpdateInputPosition(_lastPlacedRect);
+  _cand->UpdateInputPosition(_lastPlacedRect);
 }
 
 /* Inline Preedit */

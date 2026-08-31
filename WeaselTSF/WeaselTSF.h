@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "Globals.h"
 #include <WeaselIPC.h>
@@ -122,6 +122,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   BOOL _IsCurrentComposition(ITfComposition* pComposition);
   void _SetComposition(com_ptr<ITfComposition> pComposition);
   void _SetCompositionPosition(const RECT& rc);
+  void _ApplyPendingPosition();
+  void _CacheCaretRect(TfEditCookie ec, com_ptr<ITfContext> pContext);
   BOOL _UpdateCompositionWindow(com_ptr<ITfContext> pContext);
   void _FinalizeComposition();
   void _AbortComposition(bool clear = true);
@@ -222,7 +224,28 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   LONG _cRef;  // COM ref count
 
   /* CUAS Candidate Window Position Workaround */
-  BOOL _fCUASWorkaroundTested, _fCUASWorkaroundEnabled;
+  BOOL _fCUASWorkaroundEnabled;
+  RECT _lastCaretRect = {0};  // last valid caret rect, used to seed the
+                              // candidate window when a CUAS host returns a
+                              // degenerate (zero-height) rect on the first
+                              // composition keystroke.
+  BOOL _fCompPosPlaced = FALSE;  // whether the candidate window has been
+                                 // positioned at least once for the current
+                                 // composition. While FALSE, a degenerate
+                                 // (CUAS) rect falls back to _lastCaretRect
+                                 // instead of leaving the window at its prior
+                                 // spot. Once TRUE, degenerate frames are
+                                 // ignored so a good position is never
+                                 // overwritten by a stale cached caret rect.
+
+  // The candidate window is destroyed after every composition
+  // (_EndComposition's endUI defaults to TRUE), and
+  // weasel::UI::UpdateInputPosition() silently drops the rect while no window
+  // exists -- it has no pending-position cache. So the first keystroke's
+  // position is always lost. Remember it here and re-apply it via
+  // _ApplyPendingPosition() once StartUI() has recreated the window.
+  RECT _lastPlacedRect = {0};
+  BOOL _fHaveLastPlaced = FALSE;
 
   /* Weasel Related */
   weasel::Client m_client;
