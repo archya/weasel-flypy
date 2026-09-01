@@ -42,11 +42,6 @@ STDMETHODIMP WeaselTSF::OnEndEdit(ITfContext* pContext,
           pRangeComposition->Release();
         }
       }
-    } else {
-      // Cache the caret position while not composing, so the candidate window
-      // can be seeded when a CUAS host returns a degenerate rect on the first
-      // composition keystroke.
-      _CacheCaretRect(ecReadOnly, com_ptr<ITfContext>(pContext));
     }
   }
 
