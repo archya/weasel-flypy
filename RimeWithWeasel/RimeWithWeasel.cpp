@@ -585,6 +585,7 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   if (ipc_id == 0)
     weasel_status.disabled = m_disabled;
 
+  const bool prev_ascii_mode = weasel_status.ascii_mode;
   _GetStatus(weasel_status, ipc_id, weasel_context);
 
   SessionStatus& session_status = get_session_status(ipc_id);
@@ -596,6 +597,18 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   if (!_ShowMessage(weasel_context, weasel_status)) {
     m_ui->Hide();
     m_ui->Update(weasel_context, weasel_status);
+  }
+
+  if (weasel_status.ascii_mode != prev_ascii_mode) {
+    // UI::Update 内是 if (ctx_ == ctx && status_ == status) return;，而传入的 status
+    // 与 status_ 本是同一对象（WeaselPanel::m_status 也引用它），所以 status 的变化
+    // 永远无法触发重绘 —— 是否重绘只看 ctx 是否变化。在没有输入上下文的窗口里
+    // ctx 恒为空且不变，面板就停在上一次画好的图标上（表现为切换前的中/英 图标）。
+    // 中英状态确实变化时强制重绘一次，保证状态提示与实际一致。
+    weasel_status.type = SCHEMA;
+    m_ui->Refresh();
+    if (m_show_notifications_time)
+      m_ui->ShowWithTimeout(m_show_notifications_time);
   }
 
   _RefreshTrayIcon(session_id, _UpdateUICallback);
