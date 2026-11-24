@@ -108,6 +108,9 @@ class WeaselPanel
   weasel::Context& m_ctx;
   weasel::Context& m_octx;
   weasel::Status& m_status;
+  // 上一次重绘时的中/英状态：ctx 不变而 ascii_mode 变化时（在没有输入上下文的
+  // 窗口里按全局中英切换热键）也必须重绘状态图标，否则会一直显示旧图标
+  bool m_oascii;
   weasel::UIStyle& m_style;
   weasel::UIStyle& m_ostyle;
   const bool& m_in_server;

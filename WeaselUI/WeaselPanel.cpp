@@ -55,6 +55,7 @@ WeaselPanel::WeaselPanel(weasel::UI& ui)
       m_ctx(ui.ctx()),
       m_octx(ui.octx()),
       m_status(ui.status()),
+      m_oascii(false),
       m_in_server(ui.InServer()),
       m_style(ui.style()),
       m_ostyle(ui.ostyle()),
@@ -173,8 +174,12 @@ void WeaselPanel::Refresh() {
     ReleaseDC(dc);
     _ResizeWindow();
     _RepositionWindow();
-    if (m_ctx != m_octx) {
+    // 除候选/预编辑内容外，中/英状态图标的变化也必须触发重绘：
+    // 在没有输入上下文的窗口里按全局中英切换热键时 ctx 恒定不变，
+    // 只比较 ctx 会让面板一直停在上一次绘制的中/英图标上。
+    if (m_ctx != m_octx || m_status.ascii_mode != m_oascii) {
       m_octx = m_ctx;
+      m_oascii = m_status.ascii_mode;
       RedrawWindow();
     }
   }
