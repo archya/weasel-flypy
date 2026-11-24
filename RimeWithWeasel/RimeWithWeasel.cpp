@@ -585,6 +585,16 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   if (ipc_id == 0)
     weasel_status.disabled = m_disabled;
 
+  // UI::Update 的守卫是 if (ctx_ == ctx && status_ == status) return;，而这里传入的
+  // status 就是 m_ui->status() 本身（_GetStatus 就地改写它），自比较恒成立 —— 于是
+  // "要不要重绘"实际上只取决于 ctx 有没有变化，状态变化本身无法触发重绘。
+  // 在没有输入上下文的窗口里 ctx 恒为空且不变，Update 必定早退，而 UI::Refresh()
+  // 除 Update 之外没有任何调用者，面板就永远停在上一次画好的帧上：按全局中英切换
+  // 热键时状态提示弹的是旧图标（窗口本来就可见，ShowWindow 不会带来 WM_PAINT）。
+  // 因此记录切换前的值，并在"ctx 不变但状态确实变了"时补一次显式刷新。
+  const bool prev_ascii_mode = weasel_status.ascii_mode;
+  const bool ctx_unchanged = (m_ui->ctx() == weasel_context);
+
   _GetStatus(weasel_status, ipc_id, weasel_context);
 
   SessionStatus& session_status = get_session_status(ipc_id);
@@ -596,6 +606,21 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   if (!_ShowMessage(weasel_context, weasel_status)) {
     m_ui->Hide();
     m_ui->Update(weasel_context, weasel_status);
+  }
+
+  if (ctx_unchanged && weasel_status.ascii_mode != prev_ascii_mode) {
+    // 走到这里说明：候选内容没变、只有中/英状态变了 —— 这正是上面那条守卫会
+    // 让 Update 早退的情形。这里显式刷新一次，让面板按新状态重绘。
+    // 顺序不能颠倒：Refresh() 内部会先 Hide 并清掉倒计时定时器，所以必须先把
+    // "原本是否可见"记下来，之后再按原样重新显示，否则状态提示会消失。
+    const bool was_shown = m_ui->IsShown();
+    m_ui->Refresh();
+    if (was_shown) {
+      if (m_show_notifications_time)
+        m_ui->ShowWithTimeout(m_show_notifications_time);
+      else
+        m_ui->Show();
+    }
   }
 
   _RefreshTrayIcon(session_id, _UpdateUICallback);
