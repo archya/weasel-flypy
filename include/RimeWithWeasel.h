@@ -62,6 +62,7 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
                          const std::string& opt,
                          bool val);
   virtual void UpdateColorTheme(BOOL darkMode);
+  virtual void ToggleGlobalAsciiMode();
 
   void OnUpdateUI(std::function<void()> const& cb);
 
@@ -118,6 +119,9 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   SessionStatusMap m_session_status_map;
   bool m_current_dark_mode;
   bool m_global_ascii_mode;
+  // 最近一次已知的全局中英状态：会话全部销毁时也记住，
+  // 供新建会话继承（AddSession）与全局热键取反（ToggleGlobalAsciiMode）
+  bool m_global_ascii_last;
   int m_show_notifications_time;
   DWORD m_pid;
 };

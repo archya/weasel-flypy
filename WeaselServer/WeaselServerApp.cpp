@@ -11,12 +11,30 @@
 // 故回到 Alt+`。Alt+Delete 非 SAS（SAS 需 Ctrl+Alt+Del），VK_DELETE 仍安全可用。
 static const UINT kWeaselUndoHotkeyId = 1;
 static const UINT kWeaselStatsTimerId = 2;  // 输入统计：30s 落盘定时器
+static const UINT kWeaselAsciiHotkeyId = 3;  // 全局中英切换：Ctrl+Alt+/
+
+// —— 全局中英切换：Ctrl+Alt+/（VK_OEM_2）——
+// RegisterHotKey 是系统级热键，不依赖焦点是否落在文本框，因此可在桌面/资源管理器
+// 列表等"没有输入上下文"的地方切换；配合 weasel.yaml 的 global_ascii: true，
+// 一次切换会广播到所有会话（见 RimeWithWeaselHandler::ToggleGlobalAsciiMode）。
+// 这里走命名管道触发，原因是：server 的 pipe 线程持 g_api_mutex 串行处理请求，
+// 若在消息线程同步等待响应，而 pipe 线程处理中又要回调 UI/托盘（回到消息线程），
+// 两边就会互等；放到独立线程发送即可完全避开。
+static void RequestToggleAscii() {
+  std::thread([]() {
+    weasel::Client client;
+    if (client.Connect())
+      client.TrayCommand(ID_WEASELTRAY_TOGGLE_ASCII);
+  }).detach();
+}
 
 static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
                                                 WPARAM wParam, LPARAM lParam) {
   if (msg == WM_HOTKEY) {
     if (wParam == kWeaselUndoHotkeyId) {
       WeaselUndo::instance().UndoLast();  // 撤回最近一次上屏：弹栈+线程校验+模拟退格
+    } else if (wParam == kWeaselAsciiHotkeyId) {
+      RequestToggleAscii();  // 全局中英切换
     }
     return 0;
   }
@@ -79,6 +97,9 @@ int WeaselServerApp::Run() {
   if (hotkey_wnd) {
     ::RegisterHotKey(hotkey_wnd, kWeaselUndoHotkeyId,
                      MOD_ALT, VK_OEM_3);
+    // 全局中英切换：Ctrl+Alt+/（不依赖焦点；Ctrl+Alt 组合极少被应用占用）
+    ::RegisterHotKey(hotkey_wnd, kWeaselAsciiHotkeyId,
+                     MOD_CONTROL | MOD_ALT, VK_OEM_2);
     ::SetTimer(hotkey_wnd, kWeaselStatsTimerId, 30000, NULL);  // 输入统计：30s 落盘
   }
 
@@ -90,6 +111,7 @@ int WeaselServerApp::Run() {
   // 清理热键与隐藏窗口
   if (hotkey_wnd) {
     ::UnregisterHotKey(hotkey_wnd, kWeaselUndoHotkeyId);
+    ::UnregisterHotKey(hotkey_wnd, kWeaselAsciiHotkeyId);
     ::DestroyWindow(hotkey_wnd);
   }
   ::UnregisterClassW(wc.lpszClassName, wc.hInstance);

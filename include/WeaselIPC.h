@@ -84,6 +84,8 @@ struct RequestHandler {
   virtual void StartMaintenance() {}
   virtual void EndMaintenance() {}
   virtual void SetOption(DWORD session_id, const std::string& opt, bool val) {}
+  // 全局中英文：翻转所有会话的 ascii_mode（供无焦点场景的全局热键调用）
+  virtual void ToggleGlobalAsciiMode() {}
   virtual void UpdateColorTheme(BOOL darkMode) {}
 };
 

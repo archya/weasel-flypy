@@ -119,6 +119,10 @@ LRESULT ServerImpl::OnCommand(UINT uMsg,
     case ID_WEASELTRAY_DISABLE_ASCII:
       m_pRequestHandler->SetOption(lParam, "ascii_mode", false);
       return 0;
+    case ID_WEASELTRAY_TOGGLE_ASCII:
+      // 全局中英切换（无焦点也可用）：由 pipe 线程串行处理，与按键路径共用 g_api_mutex
+      m_pRequestHandler->ToggleGlobalAsciiMode();
+      return 0;
     default:;
   }
 

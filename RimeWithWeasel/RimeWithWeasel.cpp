@@ -42,6 +42,7 @@ RimeWithWeaselHandler::RimeWithWeaselHandler(UI* ui)
       m_disabled(true),
       m_current_dark_mode(false),
       m_global_ascii_mode(false),
+      m_global_ascii_last(false),
       m_show_notifications_time(1200),
       _UpdateUICallback(NULL) {
   m_ui->InServer() = true;
@@ -174,13 +175,15 @@ DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
   }
   RimeSessionId session_id = (RimeSessionId)rime_api->create_session();
   if (m_global_ascii_mode) {
+    // 继承全局中英状态：优先取存活会话的实时值；一个会话都没有时用上次切换缓存的值
+    bool inherited = m_global_ascii_last;
     for (const auto& pair : m_session_status_map) {
-      if (pair.first) {
-        rime_api->set_option(session_id, "ascii_mode",
-                             !!pair.second.status.is_ascii_mode);
+      if (pair.first && pair.second.session_id) {
+        inherited = !!pair.second.status.is_ascii_mode;
         break;
       }
     }
+    rime_api->set_option(session_id, "ascii_mode", inherited);
   }
 
   WeaselSessionId ipc_id =
@@ -521,6 +524,24 @@ void RimeWithWeaselHandler::SetOption(WeaselSessionId ipc_id,
   _UpdateUI(ipc_id ? ipc_id : m_active_session);
 }
 
+void RimeWithWeaselHandler::ToggleGlobalAsciiMode() {
+  if (m_disabled)
+    return;
+  // 当前全局状态：优先取存活会话的实时值；一个会话都没有时用上次缓存的值
+  bool current = m_global_ascii_last;
+  for (const auto& pair : m_session_status_map) {
+    if (pair.first && pair.second.session_id) {
+      current = !!pair.second.status.is_ascii_mode;
+      break;
+    }
+  }
+  bool next = !current;
+  m_global_ascii_last = next;
+  // ipc_id = 0 = 无会话客户端：global_ascii 开启时 SetOption 会广播到所有会话，
+  // 关闭时退回 m_active_session，均不需要额外的遍历
+  SetOption(0, "ascii_mode", next);
+}
+
 void RimeWithWeaselHandler::OnUpdateUI(std::function<void()> const& cb) {
   _UpdateUICallback = cb;
 }
@@ -797,6 +818,8 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
         .append(L"\n");
     if (m_global_ascii_mode &&
         (session_status.status.is_ascii_mode != status.is_ascii_mode)) {
+      // 记住全局状态：即使随后所有会话销毁，新建会话也能继承
+      m_global_ascii_last = !!status.is_ascii_mode;
       for (auto& pair : m_session_status_map) {
         if (pair.first != ipc_id)
           rime_api->set_option(to_session_id(pair.first), "ascii_mode",
