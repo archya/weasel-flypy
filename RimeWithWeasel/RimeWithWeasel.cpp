@@ -175,15 +175,22 @@ DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
   }
   RimeSessionId session_id = (RimeSessionId)rime_api->create_session();
   if (m_global_ascii_mode) {
-    // 继承全局中英状态：优先取存活会话的实时值；一个会话都没有时用上次切换缓存的值
+    // 继承全局中英状态：优先实时查询存活会话（session_status.status 是快照，
+    // 广播式 set_option 不会刷新它，用它会把新会话带回旧状态）；
+    // 一个会话都没有时用上次切换缓存的值
     bool inherited = m_global_ascii_last;
     for (const auto& pair : m_session_status_map) {
-      if (pair.first && pair.second.session_id) {
-        inherited = !!pair.second.status.is_ascii_mode;
-        break;
+      if (!pair.first || !pair.second.session_id)
+        continue;
+      RIME_STRUCT(RimeStatus, inherit_status);
+      if (rime_api->get_status(pair.second.session_id, &inherit_status)) {
+        inherited = !!inherit_status.is_ascii_mode;
+        rime_api->free_status(&inherit_status);
       }
+      break;
     }
     rime_api->set_option(session_id, "ascii_mode", inherited);
+    m_global_ascii_last = inherited;
   }
 
   WeaselSessionId ipc_id =
@@ -508,6 +515,9 @@ void RimeWithWeaselHandler::EndMaintenance() {
 void RimeWithWeaselHandler::SetOption(WeaselSessionId ipc_id,
                                       const std::string& opt,
                                       bool val) {
+  // 记住全局中英状态：切换来源可能是全局热键、托盘、语言栏或 WeaselServer.exe /ascii
+  if (opt == "ascii_mode")
+    m_global_ascii_last = val;
   // from no-session client, not actual typing session
   if (!ipc_id) {
     if (m_global_ascii_mode && opt == "ascii_mode") {
@@ -527,13 +537,20 @@ void RimeWithWeaselHandler::SetOption(WeaselSessionId ipc_id,
 void RimeWithWeaselHandler::ToggleGlobalAsciiMode() {
   if (m_disabled)
     return;
-  // 当前全局状态：优先取存活会话的实时值；一个会话都没有时用上次缓存的值
+  // 当前全局状态必须用 rime_api->get_status() 实时查询存活会话，
+  // 不能读 session_status.status —— 它只是"该会话上次按键请求时的快照"，
+  // 广播式 set_option 不会刷新它，会导致每次都被误判为"当前是中文"，
+  // 表现为热键只能单向切到英文、切不回来。
   bool current = m_global_ascii_last;
   for (const auto& pair : m_session_status_map) {
-    if (pair.first && pair.second.session_id) {
-      current = !!pair.second.status.is_ascii_mode;
-      break;
+    if (!pair.first || !pair.second.session_id)
+      continue;
+    RIME_STRUCT(RimeStatus, current_status);
+    if (rime_api->get_status(pair.second.session_id, &current_status)) {
+      current = !!current_status.is_ascii_mode;
+      rime_api->free_status(&current_status);
     }
+    break;
   }
   bool next = !current;
   m_global_ascii_last = next;
