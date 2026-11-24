@@ -6,18 +6,11 @@
 #include "../WeaselUndo/WeaselUndo.h"
 #include "../WeaselStats/WeaselStats.h"
 
-// —— 撤回功能：全局热键（Alt+`，撤回最近一次上屏）——
-// 右 Ctrl+` 实测：WorkBuddy 仍不动（Chromium 渲染进程线程边界问题），且单 Ctrl 误触 IME 中英文切换；
-// 故回到 Alt+`。Alt+Delete 非 SAS（SAS 需 Ctrl+Alt+Del），VK_DELETE 仍安全可用。
 static const UINT kWeaselUndoHotkeyId = 1;
 static const UINT kWeaselStatsTimerId = 2;  // 输入统计：30s 落盘定时器
-static const UINT kWeaselAsciiHotkeyId = 3;  // 全局中英切换：Ctrl+Alt+/
 
-// —— 全局中英切换：Ctrl+Alt+/（VK_OEM_2）——
-// RegisterHotKey 是系统级热键，不依赖焦点是否落在文本框，因此可在桌面/资源管理器
-// 列表等"没有输入上下文"的地方切换；配合 weasel.yaml 的 global_ascii: true，
-// 一次切换会广播到所有会话（见 RimeWithWeaselHandler::ToggleGlobalAsciiMode）。
-// 这里走命名管道触发，原因是：server 的 pipe 线程持 g_api_mutex 串行处理请求，
+// —— 全局中英切换：单击 Ctrl（Raw Input）——
+// 走命名管道触发，原因是：server 的 pipe 线程持 g_api_mutex 串行处理请求，
 // 若在消息线程同步等待响应，而 pipe 线程处理中又要回调 UI/托盘（回到消息线程），
 // 两边就会互等；放到独立线程发送即可完全避开。
 static void RequestToggleAscii() {
@@ -28,14 +21,68 @@ static void RequestToggleAscii() {
   }).detach();
 }
 
+// —— 单击 Ctrl 的判定（对齐 librime ascii_composer 的语义，阈值放宽）——
+// 按下 Ctrl 后若在 kAsciiTapMaxMs 内直接松开、且中间没有按下别的键，才算"单击"；
+// 期间按了其它键（Ctrl+C / Ctrl+V / 本机的 Ctrl+/ 等）即取消，因此不会与组合键冲突。
+// 阈值比 librime 的 500ms 宽松：松键稍慢时 500ms 会表现为"按了没反应"。
+// 状态只在消息线程访问（WM_INPUT 由消息循环派发），无需加锁。
+static const DWORD kAsciiTapMaxMs = 1000;
+static bool g_ascii_tap_armed = false;
+static DWORD g_ascii_tap_tick = 0;
+
+static bool OtherModifierDown() {
+  return (::GetAsyncKeyState(VK_SHIFT) & 0x8000) ||
+         (::GetAsyncKeyState(VK_MENU) & 0x8000) ||
+         (::GetAsyncKeyState(VK_LWIN) & 0x8000) ||
+         (::GetAsyncKeyState(VK_RWIN) & 0x8000);
+}
+
+static void HandleRawInput(LPARAM lParam) {
+  RAWINPUT raw = {0};
+  UINT size = sizeof(raw);
+  if (::GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &raw, &size,
+                        sizeof(RAWINPUTHEADER)) == (UINT)-1)
+    return;
+  if (raw.header.dwType != RIM_TYPEKEYBOARD)
+    return;
+  const RAWKEYBOARD& kb = raw.data.keyboard;
+  if (kb.VKey == 0xFF)  // 部分键盘发出的伪键，忽略
+    return;
+  const bool is_up = (kb.Flags & RI_KEY_BREAK) != 0;
+  // 不同键盘/驱动上报的 Ctrl 虚拟键码可能是通用码 VK_CONTROL，也可能是左右专用码，
+  // 两者都接受（左右 Ctrl 行为一致，与原先 switch_key 里 L/R 同值的设定相同）。
+  const bool is_ctrl = (kb.VKey == VK_CONTROL || kb.VKey == VK_LCONTROL ||
+                        kb.VKey == VK_RCONTROL);
+  if (is_ctrl) {
+    if (is_up) {
+      if (g_ascii_tap_armed) {
+        g_ascii_tap_armed = false;
+        if (::GetTickCount() - g_ascii_tap_tick <= kAsciiTapMaxMs)
+          RequestToggleAscii();  // 单击 Ctrl → 全局中英切换
+      }
+    } else if (!g_ascii_tap_armed && !OtherModifierDown()) {
+      // 只在没有其它修饰键同时按着时预备；按住不放产生的自动重复不刷新计时，
+      // 因此长按后松开不会误切。
+      g_ascii_tap_armed = true;
+      g_ascii_tap_tick = ::GetTickCount();
+    }
+  } else if (!is_up) {
+    g_ascii_tap_armed = false;  // 中间按了别的键 → 不是单击
+  }
+}
+
 static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
                                                 WPARAM wParam, LPARAM lParam) {
   if (msg == WM_HOTKEY) {
     if (wParam == kWeaselUndoHotkeyId) {
       WeaselUndo::instance().UndoLast();  // 撤回最近一次上屏：弹栈+线程校验+模拟退格
-    } else if (wParam == kWeaselAsciiHotkeyId) {
-      RequestToggleAscii();  // 全局中英切换
     }
+    return 0;
+  }
+  if (msg == WM_INPUT) {
+    // 全局中英切换的按键来源（RAWINPUT 打在注册时指定的本窗口上，
+    // 与前台窗口无关）。已处理本消息，按 MSDN 要求返回 0。
+    HandleRawInput(lParam);
     return 0;
   }
   if (msg == WM_TIMER) {
@@ -82,8 +129,10 @@ int WeaselServerApp::Run() {
   m_server.SetTrayRefreshCallback([this]() { tray_icon.ApplyRefresh(); });
   tray_icon.RequestRefresh();
 
-  // —— 撤回功能：建隐藏 message-only 窗口并注册全局热键（Alt+`，撤回最近一次上屏）——
-  // 同一线程创建的窗口由下方 m_server.Run() 的 WTL 消息循环泵送 WM_HOTKEY。
+  // —— 撤回热键 Alt+`；全局中英切换用 Raw Input 监听"单击 Ctrl" ——
+  // 建隐藏 message-only 窗口，由下方 m_server.Run() 的 WTL 消息循环泵送
+  // WM_HOTKEY / WM_INPUT。Alt 非 SAS 组合，安全可用；message-only 窗口同样可以
+  // 作为 Raw Input 的 hwndTarget（已实测收到 WM_INPUT）。
   WNDCLASSEXW wc = {sizeof(wc)};
   wc.lpfnWndProc = WeaselUndoHotkeyWndProc;
   wc.hInstance = ::GetModuleHandle(NULL);
@@ -92,15 +141,17 @@ int WeaselServerApp::Run() {
   HWND hotkey_wnd = ::CreateWindowExW(0, wc.lpszClassName, NULL, 0,
                                       0, 0, 0, 0, HWND_MESSAGE, NULL,
                                       wc.hInstance, NULL);
-  // 撤回热键：Alt+`（VK_OEM_3）。右 Ctrl+` 实测 WorkBuddy 仍不动（渲染进程线程边界），
-  // 且单 Ctrl 误触 IME 中英文切换，故回退到 Alt+`。Alt 非 SAS 组合，VK_DELETE 安全可用。
   if (hotkey_wnd) {
     ::RegisterHotKey(hotkey_wnd, kWeaselUndoHotkeyId,
                      MOD_ALT, VK_OEM_3);
-    // 全局中英切换：Ctrl+Alt+/（不依赖焦点；Ctrl+Alt 组合极少被应用占用）
-    ::RegisterHotKey(hotkey_wnd, kWeaselAsciiHotkeyId,
-                     MOD_CONTROL | MOD_ALT, VK_OEM_2);
     ::SetTimer(hotkey_wnd, kWeaselStatsTimerId, 30000, NULL);  // 输入统计：30s 落盘
+    // 全局中英切换：单击 Ctrl。这里刻意不用 RegisterHotKey —— 它表达不了"单独点一下
+    // 修饰键"，而且会独占组合键、屏蔽其它程序对该组合的使用（原先占用 Ctrl+Alt+/ 就
+    // 有此副作用）。Raw Input 不吞键、不给按键路径加延迟（WM_INPUT 是投递到本窗口
+    // 消息队列的，不像低级键盘钩子那样在系统输入路径上同步回调），窗口非前台也能收到。
+    RAWINPUTDEVICE rid = {0x01, 0x06, RIDEV_INPUTSINK, hotkey_wnd};
+    if (!::RegisterRawInputDevices(&rid, 1, sizeof(rid)))
+      ::OutputDebugStringW(L"[WeaselServer] RegisterRawInputDevices failed\n");
   }
 
   int ret = m_server.Run();
@@ -108,10 +159,12 @@ int WeaselServerApp::Run() {
   // 输入统计：服务退出前落盘（确保最后 30s 窗口内数据不丢）
   WeaselStats::instance().Flush();
 
-  // 清理热键与隐藏窗口
+  // 清理热键、Raw Input 注册与隐藏窗口
   if (hotkey_wnd) {
     ::UnregisterHotKey(hotkey_wnd, kWeaselUndoHotkeyId);
-    ::UnregisterHotKey(hotkey_wnd, kWeaselAsciiHotkeyId);
+    // 注销 Raw Input（RIDEV_REMOVE 要求 hwndTarget 为 NULL）
+    RAWINPUTDEVICE rid_remove = {0x01, 0x06, RIDEV_REMOVE, NULL};
+    ::RegisterRawInputDevices(&rid_remove, 1, sizeof(rid_remove));
     ::DestroyWindow(hotkey_wnd);
   }
   ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
