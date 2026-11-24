@@ -27,8 +27,9 @@ static void RequestToggleAscii() {
 // 阈值比 librime 的 500ms 宽松：松键稍慢时 500ms 会表现为"按了没反应"。
 // 状态只在消息线程访问（WM_INPUT 由消息循环派发），无需加锁。
 static const DWORD kAsciiTapMaxMs = 1000;
-static bool g_ascii_tap_armed = false;
-static DWORD g_ascii_tap_tick = 0;
+static bool g_ctrl_down = false;   // Ctrl 当前是否按下（用于识别自动重复）
+static bool g_ctrl_dirty = false;  // 本次按下期间是否按过别的键/同时按着别的修饰键
+static DWORD g_ctrl_tick = 0;      // 本次按下的时刻
 
 static bool OtherModifierDown() {
   return (::GetAsyncKeyState(VK_SHIFT) & 0x8000) ||
@@ -55,19 +56,22 @@ static void HandleRawInput(LPARAM lParam) {
                         kb.VKey == VK_RCONTROL);
   if (is_ctrl) {
     if (is_up) {
-      if (g_ascii_tap_armed) {
-        g_ascii_tap_armed = false;
-        if (::GetTickCount() - g_ascii_tap_tick <= kAsciiTapMaxMs)
+      if (g_ctrl_down) {
+        g_ctrl_down = false;
+        // 单击 = 按下后阈值内松开、期间没按过别的键、且当时没有同时按着别的修饰键
+        if (!g_ctrl_dirty && ::GetTickCount() - g_ctrl_tick <= kAsciiTapMaxMs)
           RequestToggleAscii();  // 单击 Ctrl → 全局中英切换
       }
-    } else if (!g_ascii_tap_armed && !OtherModifierDown()) {
-      // 只在没有其它修饰键同时按着时预备；按住不放产生的自动重复不刷新计时，
-      // 因此长按后松开不会误切。
-      g_ascii_tap_armed = true;
-      g_ascii_tap_tick = ::GetTickCount();
+    } else if (!g_ctrl_down) {
+      // 只在"已确认松开 → 再次按下"时开启新一轮；按住不放产生的自动重复不会走到
+      // 这里，所以长按后松手不会误切。若某次抬起事件丢失导致状态残留，也会在下一次
+      // 按下时被重新计时（自愈，最多损失一次点击）。
+      g_ctrl_down = true;
+      g_ctrl_tick = ::GetTickCount();
+      g_ctrl_dirty = OtherModifierDown();
     }
-  } else if (!is_up) {
-    g_ascii_tap_armed = false;  // 中间按了别的键 → 不是单击
+  } else if (!is_up && g_ctrl_down) {
+    g_ctrl_dirty = true;  // 期间按了别的键 → 本次不是单击（Ctrl+C / Ctrl+/ 等）
   }
 }
 
