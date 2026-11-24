@@ -585,7 +585,6 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   if (ipc_id == 0)
     weasel_status.disabled = m_disabled;
 
-  const bool prev_ascii_mode = weasel_status.ascii_mode;
   _GetStatus(weasel_status, ipc_id, weasel_context);
 
   SessionStatus& session_status = get_session_status(ipc_id);
@@ -597,14 +596,6 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   if (!_ShowMessage(weasel_context, weasel_status)) {
     m_ui->Hide();
     m_ui->Update(weasel_context, weasel_status);
-  } else if (weasel_status.ascii_mode != prev_ascii_mode) {
-    // _ShowMessage 有三条 return true 的路径，其中两条只回传"面板还在倒计时"
-    // 而不刷新面板，也不设 type：连续按中英切换键时（上一次的提示尚未消失），
-    // 状态提示图标就会停在上一次的状态上。状态确实变了就补刷一次。
-    weasel_status.type = SCHEMA;
-    m_ui->Update(weasel_context, weasel_status);
-    if (m_show_notifications_time)
-      m_ui->ShowWithTimeout(m_show_notifications_time);
   }
 
   _RefreshTrayIcon(session_id, _UpdateUICallback);
