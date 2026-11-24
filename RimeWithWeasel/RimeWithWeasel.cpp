@@ -1533,6 +1533,11 @@ void RimeWithWeaselHandler::_GetStatus(Status& stat,
       }
     }
     rime_api->free_status(&status);
+  } else if (m_global_ascii_mode) {
+    // 会话不存在时（焦点落在没有输入上下文的窗口、会话刚被 EndSession，
+    // 或全局热键刷新到一个已销毁会话）get_status 会失败，此时若不兜底，
+    // stat.ascii_mode 会保留上一次的值 —— 表现为按了热键但状态提示/托盘图标还是旧状态。
+    stat.ascii_mode = m_global_ascii_last;
   }
 }
 
