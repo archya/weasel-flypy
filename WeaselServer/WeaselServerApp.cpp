@@ -75,11 +75,66 @@ static void HandleRawInput(LPARAM lParam) {
   }
 }
 
+// —— 撤回热键：判断"当前是否有候选框" ——
+// 候选窗不是服务端那个面板：WeaselTSF/CandidateList.cpp 在前台应用进程里自己
+// UI::Create 了一份 UI/WeaselPanel（服务端的 m_ui 只画状态提示与托盘图标）。
+// 因此按前台进程 pid 过滤顶层窗口，找"可见的小狼毫面板"。
+// 面板类名由 WTL 动态生成（实测 "ATL:00007FF746D40E20"，含模块地址，各进程不同），
+// 不能硬编码类名；改用稳定的窗口特征：WS_EX_LAYERED|TOOLWINDOW|TOPMOST|NOACTIVATE，
+// 且类名以 "ATL:" 开头、矩形非空、窗口可见。实测这组特征全系统只有小狼毫面板满足。
+// 万一判据在某些应用里失效，最多退化为"没检测到 -> 直接撤回"（即原行为），不会更糟。
+static const DWORD kWeaselPanelExStyle =
+    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
+    0x08000000L;  // WS_EX_NOACTIVATE（直接写数值，避免旧 SDK 未定义）
+
+struct CandidateWindowProbe {
+  DWORD foreground_pid;
+  bool found;
+};
+
+static BOOL CALLBACK FindCandidateWindowProc(HWND hwnd, LPARAM lParam) {
+  auto* probe = reinterpret_cast<CandidateWindowProbe*>(lParam);
+  if (!::IsWindowVisible(hwnd))
+    return TRUE;
+  DWORD pid = 0;
+  ::GetWindowThreadProcessId(hwnd, &pid);
+  if (pid != probe->foreground_pid)
+    return TRUE;
+  const DWORD ex = static_cast<DWORD>(::GetWindowLongW(hwnd, GWL_EXSTYLE));
+  if ((ex & kWeaselPanelExStyle) != kWeaselPanelExStyle)
+    return TRUE;
+  wchar_t cls[32] = {0};
+  if (::GetClassNameW(hwnd, cls, 32) < 4 || cls[0] != L'A' ||
+      cls[1] != L'T' || cls[2] != L'L' || cls[3] != L':')
+    return TRUE;
+  RECT rc = {0};
+  ::GetWindowRect(hwnd, &rc);
+  if (rc.right <= rc.left || rc.bottom <= rc.top)
+    return TRUE;
+  probe->found = true;
+  return FALSE;  // 找到一个即可
+}
+
+static bool HasVisibleCandidateWindow() {
+  HWND fg = ::GetForegroundWindow();
+  if (!fg)
+    return false;
+  DWORD pid = 0;
+  ::GetWindowThreadProcessId(fg, &pid);
+  if (!pid)
+    return false;
+  CandidateWindowProbe probe = {pid, false};
+  ::EnumWindows(FindCandidateWindowProc, reinterpret_cast<LPARAM>(&probe));
+  return probe.found;
+}
+
 static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
                                                 WPARAM wParam, LPARAM lParam) {
   if (msg == WM_HOTKEY) {
     if (wParam == kWeaselUndoHotkeyId) {
-      WeaselUndo::instance().UndoLast();  // 撤回最近一次上屏：弹栈+线程校验+模拟退格
+      // 有候选框 -> 先清候选框再撤回；没有 -> 直接撤回（不向应用注入无谓的 Esc）。
+      // 清空与撤回在同一批 SendInput 里由 UndoLast 完成，保证 Esc 先被 TSF 处理完。
+      WeaselUndo::instance().UndoLast(HasVisibleCandidateWindow());
     }
     return 0;
   }

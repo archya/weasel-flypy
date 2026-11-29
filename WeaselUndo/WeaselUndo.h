@@ -52,19 +52,68 @@ public:
         while (m_items.size() > kMaxItems) m_items.pop_front();
     }
 
-    // 第二步（撤回热键调用）：弹栈顶，校验前台窗口后模拟退格删除
-    bool UndoLast() {
-        if (m_items.empty()) return false;
+    // 第二步（撤回热键调用）：弹栈顶，校验前台窗口后模拟退格删除。
+    // clear_candidates_first：调用方检测到候选框开着时置 true，在撤回键之前插入一次 Esc。
+    //   Esc 由 TSF 走正常按键链路（librime editor 绑定 XK_Escape -> CancelComposition
+    //   -> ctx->Clear()），引擎清组字的同时客户端的 composition / 候选窗一并消失。
+    //   只在服务端调 clear_composition 不行：inline_preedit 的组字文本由 TSF 客户端
+    //   持有，引擎状态变了客户端那半边也不会自己消失。
+    //   Esc 必须和撤回键放在同一次 SendInput 里：Esc 的 keydown 由前台线程同步处理完
+    //   之后才会取走方向键/删除键，撤回才不会落在组字态上（组字态下 ← 是移动组字
+    //   光标、Delete 会被 IME 吃掉，正是本次要修的乱删现象）。
+    bool UndoLast(bool clear_candidates_first = false) {
+        // 先中和触发热键的修饰键（Alt/` 物理仍按住）：否则目标程序会收到
+        // "Alt+Left（浏览器后退等）/ Alt+Delete / Alt+Esc（切换窗口）"，
+        // 移动、删除与清候选全部失效。仅发 keyup（不补 keydown），用户松手时
+        // 系统会补真实 keyup，状态自洽。
+        std::vector<INPUT> inputs;
+        inputs.reserve(16);
+        {
+            INPUT u = {0};
+            u.type = INPUT_KEYBOARD;
+            u.ki.dwFlags = KEYEVENTF_KEYUP;
+            u.ki.wVk = VK_LCONTROL; inputs.push_back(u);
+            u.ki.wVk = VK_RCONTROL; inputs.push_back(u);
+            u.ki.wVk = VK_LMENU;    inputs.push_back(u);
+            u.ki.wVk = VK_RMENU;    inputs.push_back(u);
+            u.ki.wVk = VK_OEM_3;    inputs.push_back(u);
+        }
+        if (clear_candidates_first) {
+            INPUT esc = {0};
+            esc.type = INPUT_KEYBOARD;
+            esc.ki.wVk = VK_ESCAPE;
+            inputs.push_back(esc);
+            INPUT escUp = esc;
+            escUp.ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs.push_back(escUp);
+        }
+        // 即使没有可撤回项 / 窗口校验失败，也要把候选框清掉 —— 用户按键的意图
+        // 至少包含"取消当前输入"。这几条早退路径原先不注入任何键。
+        const auto send_prefix = [&inputs]() {
+            ::SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
+                        sizeof(INPUT));
+        };
+
+        if (m_items.empty()) {
+            if (clear_candidates_first) send_prefix();
+            return false;
+        }
         const WeaselUndoItem& top = m_items.back();
         DWORD curThread = 0;
         HWND fg = ::GetForegroundWindow();
         if (fg) curThread = ::GetWindowThreadProcessId(fg, nullptr);
         // 跨窗口（线程不一致）则拒绝撤回，防止误删其他程序的内容
-        if (top.threadId != 0 && top.threadId != curThread) return false;
+        if (top.threadId != 0 && top.threadId != curThread) {
+            if (clear_candidates_first) send_prefix();
+            return false;
+        }
         int n = top.charCount;
         int corrected = top.codePointCount;  // A7：撤回 = 更正了这段（码点口径，与 Add 对称）
         m_items.pop_back();
-        if (n <= 0) return true;
+        if (n <= 0) {
+            if (clear_candidates_first) send_prefix();
+            return true;
+        }
         WeaselStats::instance().Correct(corrected);  // A7：记入纠错统计（Correct 自加锁，热键线程调用安全）
 
         // 找真正的焦点控件：部分程序的编辑框是子窗口、可能在另一线程，
@@ -88,22 +137,9 @@ public:
         // 不用 Shift 选区（合成 Shift 在部分程序不生效，变成“只移动不选择”，退格误删前字）；
         // 不用 VK_BACK（后向）：Backspace 在中文 IME 态会被当“整句撤销”多吃字符。
         // 热键为 Alt+`（无 Ctrl，故 Ctrl+Alt+Del 的 SAS 不会触发），VK_DELETE 可安全使用。
-        std::vector<INPUT> inputs;
-        inputs.reserve(static_cast<size_t>(n) * 4 + 16);
-
-        // 先中和触发热键的修饰键（Alt/` 物理仍按住）：
-        // 否则目标程序会收到 “Alt+Left（浏览器后退等）/ Alt+Delete”，移动与删除被破坏。
-        // 仅发 keyup（不补 keydown），用户松手时系统会补真实 keyup，状态自洽。
-        {
-            INPUT u = {0};
-            u.type = INPUT_KEYBOARD;
-            u.ki.dwFlags = KEYEVENTF_KEYUP;
-            u.ki.wVk = VK_LCONTROL; inputs.push_back(u);
-            u.ki.wVk = VK_RCONTROL; inputs.push_back(u);
-            u.ki.wVk = VK_LMENU;    inputs.push_back(u);
-            u.ki.wVk = VK_RMENU;    inputs.push_back(u);
-            u.ki.wVk = VK_OEM_3;    inputs.push_back(u);
-        }
+        // inputs 里已有"中和修饰键 (+ 清候选框的 Esc)"前缀，这里只追加撤回键。
+        // 全部放在同一次 SendInput 里，保证前台线程按序处理。
+        inputs.reserve(inputs.size() + static_cast<size_t>(n) * 4);
 
         // 左移 N 次：仅移动光标，IME 不插手，光标精确停在已上屏文本开头
         for (int i = 0; i < n; ++i) {
