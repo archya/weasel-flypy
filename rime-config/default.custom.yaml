@@ -1,0 +1,26 @@
+customization:
+  distribution_code_name: Weasel
+  distribution_version: 0.17.4
+  generator: "Rime::SwitcherSettings"
+  modified_time: "Sat Aug 29 00:48:27 2026"
+  rime_version: 1.13.1
+patch:
+  "key_binder/bindings":
+    - {accept: semicolon, send: 2, when: has_menu}
+    - {accept: apostrophe, send: 3, when: has_menu}
+    - {accept: "Control+slash", send: "1", when: has_menu}
+    - {accept: "Control+slash", send: "F13", when: always}
+  "punctuator/half_shape":
+    "/": "、"
+    "\\": "、"
+  "punctuator/full_shape":
+    "`": "·"
+    "/": "、"
+    "\\": "、"
+  schema_list:
+    - {schema: xiaohe_yinxing}
+  ascii_composer/switch_key:
+    Shift_L: noop          # 关闭左Shift切换
+    Shift_R: noop          # 关闭右Shift切换
+    Control_L: noop        # 中英切换改由全局「单击 Ctrl」接管（Raw Input），
+    Control_R: noop        # 引擎内不再处理，避免与全局切换双触发

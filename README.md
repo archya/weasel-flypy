@@ -5,6 +5,11 @@
 
 式恕堂 版權所無
 
+> ### 這是個人定製分支 · Personal fork
+>
+> 基於上游 [rime/weasel](https://github.com/rime/weasel) 的 `develop` 分支，新增單擊 Ctrl 全局中英切換、Alt+` 撤回、狀態圖標即時刷新、打字統計等改動。
+> Rime 方案、碼表與部署文檔見 **[`rime-config/`](rime-config/README.md)**。
+
 [![Download](https://img.shields.io/github/v/release/rime/weasel)](https://github.com/rime/weasel/releases/latest)
 [![Build status](https://github.com/rime/weasel/actions/workflows/commit-ci.yml/badge.svg)](https://github.com/rime/weasel/actions/workflows/commit-ci.yml)
 [![GitHub Tag](https://img.shields.io/github/tag/rime/weasel.svg)](https://github.com/rime/weasel)

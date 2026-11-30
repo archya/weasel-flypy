@@ -1,0 +1,15 @@
+customization:
+  distribution_code_name: Weasel
+  distribution_version: 0.17.4
+  generator: "Weasel::UIStyleSettings"
+  modified_time: "Mon Nov 30 12:57:01 2026"
+  rime_version: 1.13.1
+patch:
+  "style/candidate_spacing": 0
+  "style/color_scheme": dota_2
+  "style/comment_font_point": 14
+  "style/font_point": 14
+  "style/horizontal": true
+  "style/label_font_point": 14
+  "style/margin_y": 0
+  "style/spacing": 0
