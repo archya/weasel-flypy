@@ -1,0 +1,17 @@
+# Rime 配置统一使用 LF 行尾。
+#
+# 为什么要锁：Windows 默认 core.autocrlf=true，checkout 时会把文本文件还原成
+# CRLF。码表 *.dict.yaml 是「词语<Tab>编码<Tab>权重」的三列格式，行尾的 \r 会
+# 粘在最后一列上，导致权重解析异常；方案文件 likewise 以 LF 维护。
+# 锁成 eol=lf 后，无论谁 clone、在什么系统上，拿到的都是可直接用的 LF 版本。
+
+rime-config/*.yaml      text eol=lf
+rime-config/**/*.yaml   text eol=lf
+rime-config/*.yml       text eol=lf
+rime-config/**/*.yml    text eol=lf
+rime-config/**/*.md     text eol=lf
+rime-config/**/*.py     text eol=lf
+
+# Windows 批处理必须是 CRLF，否则 cmd.exe 解析异常
+*.bat                   text eol=crlf
+*.cmd                   text eol=crlf
