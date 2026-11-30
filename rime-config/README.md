@@ -57,27 +57,34 @@
 
 ## 三、定制点一览
 
-### 配置级（本目录可实现）
+> 完整 **18 项**功能清单（按实现顺序编号，附提交依据）见[仓库首页 README](https://github.com/archya/weasel-flypy#本版新增功能)。
+> 本节按「改哪里」重新组织，便于定位。
+
+### 配置级（本目录即可生效）
 
 | 功能 | 实现位置 | 说明 |
 |---|---|---|
 | **四码唯一自动上屏** | `schema.yaml` → `speller/auto_select: true` | 配合 `max_code_length: 4`。编码满 4 码且候选唯一时直接上屏，无需空格。真重码（约 6.3%）按设计不自动上屏 |
 | **关闭联想与临时造词** | `schema.yaml` → `translator/enable_sentence: false` | 严格只出词库里有的候选，不再现场拼词。这一项同时根治了候选注释里出现「☯」的问题（详见 `docs/weasel_repro_setup.md` §十一） |
 | **Ctrl+/ 上下文热键** | `default.custom.yaml` → `key_binder/bindings` | 有候选时选首个上屏，无候选时吞键。哑键用 `F13`——`KeyEvent::Parse` 不认识的键名会**静默丢弃整条绑定**，不能用 `VoidSymbol` |
+| **分号／引号选第 2、3 候选** | `default.custom.yaml` → `key_binder/bindings` | `{accept: semicolon, send: 2, when: has_menu}`、`{accept: apostrophe, send: 3, when: has_menu}`。形码输入时手不离主键区即可选词 |
 | **关闭 Shift 中英切换** | `default.custom.yaml` → `ascii_composer/switch_key` | `Shift_L/R: noop`，改由全局「单击 Ctrl」接管 |
 | **标点定制** | `default.custom.yaml` → `punctuator` | `` ` `` → `·`、`/` 与 `\` → `、`。**标量只能覆盖标量**：写成 `` { commit: "·" } `` 这类 map 会与预设 `symbols.yaml` 的列表节点冲突，报 `copy on write failed; incompatible node type` |
 | **候选窗内联预编辑** | `weasel.yaml` → `style/inline_preedit: true` | 根治 LibreOffice Writer 等 CUAS 应用里候选窗错位（首键落右上、换行冻行首） |
+| **候选窗外观** | `weasel.custom.yaml` | 横排、字号 14、行距与字距归零、`dota_2` 配色 |
 
 ### 源码级（父目录 C++ 改动，需自行编译）
 
 | 功能 | 主要文件 | 说明 |
 |---|---|---|
-| **单击 Ctrl 全局中英切换** | `WeaselServer/WeaselServerApp.cpp` | Raw Input `RIDEV_INPUTSINK` 监听：1000 ms 内按下并松开、期间无其它键、按下时无其它修饰键 → 判定为"单击"。经命名管道广播到所有会话。**必须配套 `switch_key` 的 `Control_L/R: noop`**，否则双触发 |
-| **全局状态一致性** | `weasel.yaml` → `global_ascii: true` | 让"无焦点也能切"与"各文本框状态一致"两件事成立 |
-| **Alt+\` 撤回** | `WeaselUndo/WeaselUndo.h` | 有候选框时先注入 Esc 清空候选（走 TSF 正常链路）再执行撤回；无候选框时行为与原生一致 |
-| **状态图标即时刷新** | `WeaselUI/WeaselPanel.cpp` + `RimeWithWeasel/RimeWithWeasel.cpp` | 面板是分层窗口，"显示"不等于"重绘"。只变状态、候选不变的提示（中/英、简/繁）必须显式走一次 `UI::Refresh()` |
-| **打字统计** | `WeaselStats/WeaselStats.h` | 本地统计，不联网 |
-| **托盘自动获焦、禁用更新检查** | `WeaselServer/WeaselServerApp.cpp` | — |
+| **构建流程整理** | `build.bat` | 统一源码行尾、重整 Boost 检测与构建流程。`build.bat weasel` 只编译本仓库，不动 librime／data；需 `BOOST_ROOT` 指向 Boost 目录 |
+| **单击 Ctrl 全局中英切换** | `WeaselServer/WeaselServerApp.cpp` | Raw Input `RIDEV_INPUTSINK` 监听：1000 ms 内按下并松开、期间无其它键、按下时无其它修饰键 → 判定为单击。经命名管道广播到所有会话。**必须配套 `switch_key` 的 `Control_L/R: noop`**，否则双触发 |
+| **全局状态一致性** | `RimeWithWeasel/RimeWithWeasel.cpp` + `weasel.yaml` → `global_ascii: true` | 切换时用 `get_status` 实时查询存活会话；会话不存在时回落缓存；新建会话继承全局状态。让「无焦点也能切」与「各文本框状态一致」同时成立 |
+| **Alt+\` 撤回** | `WeaselUndo/WeaselUndo.h` | 记录最近 200 次上屏（字符数 + 窗口线程）；前台线程不一致则拒绝撤回。有候选框时先注入 Esc 清空候选（走 TSF 正常链路）再执行撤回；无候选框时行为与原生一致 |
+| **状态图标即时刷新** | `WeaselUI/WeaselPanel.cpp` + `RimeWithWeasel/RimeWithWeasel.cpp` | 面板是分层窗口，「显示」不等于「重绘」。只变状态、候选不变的提示（中/英、简/繁）必须显式走一次 `UI::Refresh()` |
+| **打字统计** | `WeaselStats/WeaselStats.h` | 托盘点开看今日汇总：五类字数、净录入与更正、最快速度、时段峰值。30 秒定时与退出前落盘 `weasel_stats.json`（含按日 history），纯本地不联网 |
+| **弹窗自动置前** | `WeaselServer/WeaselServerApp.h` → `ShowInfoBoxInForeground` | detached 线程 + `AttachThreadInput`，弹窗自动获得焦点，不必去任务栏点出来；回调立即返回，不阻塞 IPC |
+| **禁用网络与自动更新** | `WeaselServer/WeaselServerApp.cpp` | 移除 WinSparkle 初始化／检查／清理；「检查更新」只弹出「网络功能已禁用」提示，不发起任何网络请求 |
 
 ---
 
