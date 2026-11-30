@@ -7,8 +7,40 @@
 
 > ### 這是個人定製分支 · Personal fork
 >
-> 基於上游 [rime/weasel](https://github.com/rime/weasel) 的 `develop` 分支，新增單擊 Ctrl 全局中英切換、Alt+` 撤回、狀態圖標即時刷新、打字統計等改動。
+> 基於上游 [rime/weasel](https://github.com/rime/weasel) 的 `develop` 分支，按個人使用習慣做了源碼與配置兩層改動。
 > Rime 方案、碼表與部署文檔見 **[`rime-config/`](rime-config/README.md)**。
+
+## 本版新增功能
+
+> **🅟 源碼級** —— 需自行編譯（`build.bat weasel`），改變輸入法本體行為
+> **🅒 配置級** —— `rime-config/` 內的 Rime 配置，複製到 `%AppData%\Rime` 即生效
+>
+> 編號按實現順序。全部 18 項的實現原理、邊界與回滾方法見
+> [`rime-config/docs/weasel_repro_setup.md`](rime-config/docs/weasel_repro_setup.md)。
+
+| # | 功能 | 層級 | 怎麼用 / 效果 | 來源 |
+|:--:|---|:--:|---|---|
+| 1 | 構建流程整理 | 🅟 | 統一源碼行尾、重整 Boost 檢測與構建流程。`build.bat weasel` 只編譯 Weasel 本體，不動 librime／data（需 `BOOST_ROOT` 指向 Boost 目錄） | `e879ab3` |
+| 2 | 打字統計 | 🅟 | 托盤菜單「輸入統計」查看今日匯總：總錄入字數、漢字／英文／數字／標點／其他五類、淨錄入與更正字數、最快速度（全部／僅漢字）、時段峰值。每 30 秒與服務退出前落盤至 `weasel_stats.json`，按日留存，全程不聯網 | `687e7e9` |
+| 3 | 資訊彈窗自動置前 | 🅟 | 彈窗在獨立執行緒顯示並臨時附加前台執行緒輸入佇列，自動獲得焦點，不需去工作列點出來；菜單回調立即返回，不阻塞 IPC，避免輸入卡頓 | `687e7e9` |
+| 4 | 徹底禁用網絡與自動更新 | 🅟 | 移除 WinSparkle 的初始化、排程檢查與清理；手動「檢查更新」只彈出「網絡功能已禁用」提示，不再發起任何網絡請求 | `687e7e9` |
+| 5 | Alt+反引號鍵 撤回上屏 | 🅟 | 刪除上一次上屏的文字（← 鍵 N 次定位 + Delete N 次前向刪除）。記錄最近 200 次上屏；前台視窗執行緒與記錄時不一致則拒絕撤回，防止誤刪其它程式的內容 | `687e7e9` |
+| 6 | 全局中英切換熱鍵（初版） | 🅟 | `Ctrl+Alt+/` 在無焦點時亦可切換中英。**已被第 9 項取代**，該組合鍵現已釋放給其它程式 | `8280836` |
+| 7 | 全局中英狀態一致性 | 🅟 | 切換時用 `get_status` 即時查詢存活會話（不能讀按鍵快照，否則只會單向切）；會話不存在時回落上次快取；新建會話繼承全局狀態。需配合 `weasel.yaml` 的 `global_ascii: true` | `644dcef` `33e8863` |
+| 8 | 狀態提示圖標即時刷新 | 🅟 | 面板是分層視窗，「顯示」不等於「重繪」。候選不變、僅中英狀態改變時補一次顯式刷新，圖標不再停在切換前的樣子 | `5dffd76` `49b300b` |
+| 9 | 單擊 Ctrl 全局中英切換 | 🅟 | 以 Raw Input 監聽：按下後 1000 ms 內鬆開、期間無其它按鍵、按下時無其它修飾鍵 → 判定為單擊並全局切換。不吞鍵、不給輸入路徑加延遲，無焦點亦可用。代價：原「點 Ctrl 上屏當前編碼」的語義不再保留 | `b0eee33` `7a2b03c` |
+| 10 | 撤回前自動清空候選框 | 🅟 | 有候選框時先注入 Esc（走 TSF 正常鏈路清空 composition）再撤回；無候選框時行為與原版一致，不注入無謂的 Esc | `c60aa56` |
+| 11 | 小鶴音形方案 | 🅒 | `table_translator` 形碼引擎 + 1.1 MB 碼表，四碼上限 | `xiaohe_yinxing.schema.yaml` |
+| 12 | 四碼唯一自動上屏 | 🅒 | 編碼滿 4 碼且候選唯一時直接上屏，無需空格。真重碼（約 6.3%）仍按設計需選詞 | `speller/auto_select` |
+| 13 | 關閉聯想與臨時造詞 | 🅒 | 候選嚴格只來自碼表現成詞條，不再現場拼詞；同時從源頭根除候選註釋裏的「☯」 | `translator/enable_sentence` |
+| 14 | Ctrl+/ 上下文熱鍵 | 🅒 | 有候選時選首個上屏，無候選時吞掉該組合鍵 | `key_binder` |
+| 15 | 分號／引號選詞 | 🅒 | 有候選時 `;` 選第 2 個、`'` 選第 3 個 | `key_binder` |
+| 16 | 標點定製 | 🅒 | 反引號鍵 → `·`，`/` 與 `\` → `、`（半形與全形各一份） | `punctuator` |
+| 17 | 候選窗內聯預編輯 | 🅒 | `style/inline_preedit: true`，根治 LibreOffice Writer 等 CUAS 應用裏候選窗錯位（首鍵落右上、換行凍在行首） | `style/inline_preedit` |
+| 18 | 候選窗外觀 | 🅒 | 橫排、字號 14、行距與字距歸零、`dota_2` 配色 | `weasel.custom.yaml` |
+
+**已知取捨**：單擊 Ctrl 接管中英切換後，`commit_code`（點 Ctrl 上屏當前編碼）語義不再保留；
+`Ctrl+Alt+/` 已釋放；關閉聯想後詞庫覆蓋度即為候選範圍。
 
 [![Download](https://img.shields.io/github/v/release/rime/weasel)](https://github.com/rime/weasel/releases/latest)
 [![Build status](https://github.com/rime/weasel/actions/workflows/commit-ci.yml/badge.svg)](https://github.com/rime/weasel/actions/workflows/commit-ci.yml)
