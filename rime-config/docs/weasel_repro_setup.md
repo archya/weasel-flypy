@@ -620,11 +620,29 @@ translator:
 
 ### 回滚
 
-`git revert <本轮提交>` 后重新 `build.bat weasel`，重启服务即可；**未改任何配置文件**，快照与 `build/` 副本无需刷新。
+`git revert 5531c9b` 后重新 `build.bat weasel`，重启服务即可；**未改任何配置文件**，快照与 `build/` 副本无需刷新。
+
+### 编译验证（2026-12-03，agent 执行）
+
+`unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy NO_PROXY no_proxy && cmd //c "build.bat weasel"`，x64 / Win32 两轮均 **0 错误**（存量警告 26 / 2，本次改动的两个文件零警告），退出码 0；完整日志 `output/build_verify_20261203.log`（`output/` 已 gitignore，不进仓）。
+
+| 验证项 | 结果 |
+|---|---|
+| 产物 | `output/WeaselServer.exe` 2,354,176 B / 10:17:04（旧 2,352,128 B / 11-29 21:30），PDB 同步更新 |
+| 版本资源 | 内嵌 `0.17.4.73.5531c9b`，与当前 HEAD 一致 |
+| 新符号 | `output/WeaselServer.pdb` 中可搜到 `NotePassThroughSpace` / `NotePassThroughOther` |
+| 实际重编 | 编译日志第 227 / 616 行显示 `RimeWithWeasel.cpp` 两轮均执行 ClCompile，非「所有输出均为最新」 |
+| 运行服务 | 唯一进程 PID 20904，10:19:11 启动，路径 `output\WeaselServer.exe`；晚于 exe 生成时间，已加载新二进制 |
+
+**DLL 无需覆盖**：`WeaselUndo.h` 只被 server 侧 `RimeWithWeasel.cpp` / `WeaselServerApp.cpp` 引用，TSF 工程不引用。全量构建虽顺带重生成 `output/weasel.dll`，`System32` / `SysWOW64` 里的旧 DLL 可继续用（两边 hash 不同属预期，别据此误判部署失败）。
+
+> 编译只能证明新代码进入了二进制，**功能是否符合预期仍需人工实测**：打词 → 空格 → Alt+` 撤回，词与空格应一起消失；空格后又打了字母则退回原行为。
 
 ---
 
 ## 附录：本机当前状态（记录于 2026-11-30）
+
+> 本节为 11-30 的历史快照；当前 HEAD、二进制版本与部署状态见 §十二「编译验证」。
 
 | 项 | 值 |
 |---|---|
