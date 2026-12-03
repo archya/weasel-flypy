@@ -273,6 +273,23 @@ void RimeWithWeaselHandler::UpdateColorTheme(BOOL darkMode) {
   m_ui->style() = get_session_status(m_active_session).style;
 }
 
+// 撤回功能：纯修饰键不算「输入了东西」。
+// 按 Alt 准备 Alt+` 撤回热键（以及单击 Ctrl 全局中英切换）时，修饰键自身的
+// keydown 不能打断「刚输入空格」状态，否则用户一按 Alt 空格就合并不了。
+static bool IsPureModifierKey(UINT keycode) {
+  switch (keycode) {
+    case ibus::Shift_L: case ibus::Shift_R:
+    case ibus::Control_L: case ibus::Control_R:
+    case ibus::Alt_L: case ibus::Alt_R:
+    case ibus::Meta_L: case ibus::Meta_R:
+    case ibus::Caps_Lock: case ibus::Shift_Lock:
+    case ibus::Num_Lock: case ibus::Scroll_Lock:
+      return true;
+    default:
+      return false;
+  }
+}
+
 BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
                                             WeaselSessionId ipc_id,
                                             EatLine eat) {
@@ -296,6 +313,25 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
     } else if (c == ibus::Keycode::BackSpace) {  // A7：已上屏后退格 = 更正 1 字符（composing 时 Rime 吃退格，handled=TRUE 不进此分支）
       WeaselStats::instance().Correct(1);
     }
+  }
+  // —— 撤回功能：追踪「上一次上屏之后紧接着输入的空格」——
+  // 半角 / 西文态下空格不被 Rime 处理（process_key 返回 false），TSF 放行、
+  // 应用直接插入字符；get_commit 路径收不到它，所以 WeaselUndo::Record() 记不到。
+  // 全角态的空格由 punctuator 以 commit 上屏 U+3000，Record() 里同样识别为空格。
+  // 只有 keydown、无 Ctrl/Alt 修饰、且 Rime 未吃键，才算真的输入了空格字符：
+  //   · 组字态下空格是「确认候选」，Rime 已吃键，不该记；
+  //   · 其它透传键（字母 / 数字 / 退格 / 方向键 / 回车…）会插入文本或移动光标，
+  //     空格不再紧邻上屏文本，必须打断，否则撤回会多删一个字符。
+  // 纯修饰键与带 Ctrl/Alt 的组合键一律忽略：按 Alt 准备撤回热键时不能清状态
+  // （RegisterHotKey 吞下的 Alt+` 本身就带 Alt，也不应算作「又输入了东西」）。
+  if (!handled && !(keyEvent.mask & (ibus::RELEASE_MASK |
+                                     ibus::CONTROL_MASK |
+                                     ibus::ALT_MASK)) &&
+      !IsPureModifierKey(keyEvent.keycode)) {
+    if (keyEvent.keycode == ibus::space)
+      WeaselUndo::instance().NotePassThroughSpace();
+    else
+      WeaselUndo::instance().NotePassThroughOther();
   }
   // vim_mode when keydown only
   if (!handled && !(keyEvent.mask & ibus::Modifier::RELEASE_MASK)) {

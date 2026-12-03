@@ -592,6 +592,38 @@ translator:
 
 ---
 
+## 十二、撤回时连带删除刚输入的空格（2026-12-03，源码级）
+
+**需求**：上一次上屏之后紧接着输入了空格，按 Alt+` 撤回时，要把「空格 + 空格之前那次上屏」一起删掉。
+
+### 为什么原来会删错（根因）
+
+撤回是「← 左移 N 次 + Delete 前向删 N 次」，N = 栈顶那次上屏的 UTF-16 单元数。空格在半角／西文态下**不被 Rime 处理**：`process_key` 返回 false → TSF 放行 → 应用自己插入空格字符 → 不走 `get_commit`，`WeaselUndo::Record()` 根本收不到它。于是光标停在空格之后，而 N 不含空格：例如「你好␣」(N=2) 撤回会从位置 3 左移 2 到位置 1，删掉「好␣」，**留下「你」**。要删干净必须让 N = 上屏字符数 + 1。
+
+### 改动（两处）
+
+| 文件 | 改动 |
+|---|---|
+| `RimeWithWeasel/RimeWithWeasel.cpp` | 在 `ProcessKeyEvent` 里补记透传键：仅当 keydown、无 Ctrl/Alt 修饰、Rime 未吃键、且不是纯修饰键时，空格 → `NotePassThroughSpace()`，其它键 → `NotePassThroughOther()` |
+| `WeaselUndo/WeaselUndo.h` | `Record()` 把「纯空格上屏」（全角态 punctuator 提交的 U+3000）也识别为空格；新增 `m_pendingSpace` / `m_pendingSpaceThread` / `m_textAfterCommit` 三个状态与 `std::mutex`；`UndoLast()` 在条件成立时把删除长度 +1 |
+
+**两种空格来源统一**：半角／西文态走 `ProcessKeyEvent` 的 `!handled` 分支；全角态由 `punctuator` 以 `commit` 上屏 U+3000，走 `_Respond → Record()`。二者都只置 `m_pendingSpace`，不单独占一格撤回栈。
+
+### 边界（务必知道）
+
+- **只在「同一前台线程」+「上屏后没插过别的透传字符」时合并**。组字态下空格是确认候选（`handled==TRUE`），不计；空格后又打了字母／退格／方向键／回车，或换了窗口，一律退回改动前的单次撤回，**不会多删**。
+- **纯修饰键与 Ctrl/Alt 组合键被忽略**：按 Alt 准备撤回热键时不能把状态清掉；单击 Ctrl 切中英也不影响。
+- **幂等而非累加**：TSF 的 `OnTestKeyDown` / `OnKeyDown` 可能对同一次物理按键各送一次 `ProcessKeyEvent`，重复调用只置位。因此连续输入多个空格时只合并 1 个（宁可少删一个空格，也不能多删一个字符）。需要「多个空格全删」要另做按键去重。
+- 撤回栈与空格状态被 pipe 线程（`Record` / `Note*`）和消息线程（`UndoLast`）同时访问，已用 `m_mtx` 串行化；`SendInput` 在锁外执行。
+- `m_textAfterCommit` 只在下一次上屏时复位；鼠标点击移动光标无法感知（与撤回栈原有的限制一致）。
+- 统计侧同步：空格此前已由 `WeaselStats::Add` 的 ascii 透传分支记过 1 字，撤回时 `Correct()` 也多扣 1 字。
+
+### 回滚
+
+`git revert <本轮提交>` 后重新 `build.bat weasel`，重启服务即可；**未改任何配置文件**，快照与 `build/` 副本无需刷新。
+
+---
+
 ## 附录：本机当前状态（记录于 2026-11-30）
 
 | 项 | 值 |
