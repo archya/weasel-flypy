@@ -86,7 +86,7 @@ public:
     }
 
     // 托盘菜单「删除指定时段数据」：删除今日 [h1, h2]（含首尾）小时段的输入记录，
-    // 返回删除的码点数（0 表示该时段无记录，未做修改）。仅支持今日——历史日没有
+    // 返回删除的码点数（0 表示该时段无记录，未做修改）。只处理今日——历史日没有
     // 小时分布，跨日时先按 RolloverIfNeeded 归档再删。
     // 5 桶没有小时维度，无法精确扣除 → 按删除占比等比例扣减，floor 余差从最大桶补扣，
     // 保持「Σ5桶 == total == Σhourly」不变量（与 weasel_stats_tools/delete_stats.py 同一算法）。
@@ -96,6 +96,57 @@ public:
     long long DeleteHourRange(int h1, int h2, bool reset_speed) {
         std::lock_guard<std::mutex> lk(m_mtx);
         RolloverIfNeeded();
+        return DeleteHourRangeLocked(h1, h2, reset_speed);
+    }
+
+    // 删除结果（托盘菜单据 found/wholeDay 组织提示文案）。
+    struct DeleteResult {
+        bool found = false;       // 该日期是否存在记录
+        bool whole_day = false;   // 是否整日删除（历史日只有日级聚合，只能整日删）
+        long long removed = 0;    // 删除的码点数
+        long long new_total = 0;  // 删除后该日（或今日）剩余总录入
+        long long old_total = 0;  // 删除前总录入
+    };
+
+    // 按日期删除任意一天的输入记录。
+    //   date 为 "YYYY-MM-DD"（与落盘格式一致）；
+    //   命中今日（会先 RolloverIfNeeded，避免删到刚跨日的旧日）→ 按 [h1,h2] 小时段删；
+    //   命中历史日 → 该日只有日级聚合（无 hourly），只能整日删除，whole_day=true；
+    //   均未命中 → found=false，不做修改。
+    // reset_speed 仅在删今日时生效（历史日的峰值随整日记录一起消失）。
+    DeleteResult DeleteByDate(const std::string& date, int h1, int h2,
+                              bool reset_speed) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        RolloverIfNeeded();
+        DeleteResult r;
+        if (h1 > h2) { int t = h1; h1 = h2; h2 = t; }  // 先归一化，供 whole_day 判定
+        if (h1 < 0) h1 = 0;
+        if (h2 > 23) h2 = 23;
+        if (date == m_today) {
+            r.found = true;
+            r.old_total = m_total;
+            r.removed = DeleteHourRangeLocked(h1, h2, reset_speed);
+            r.new_total = m_total;
+            r.whole_day = (h1 <= 0 && h2 >= 23);  // 0~23 视作整日，便于文案区分
+            return r;
+        }
+        for (size_t i = 0; i < m_history.size(); ++i) {
+            if (m_history[i].date != date) continue;
+            r.found = true;
+            r.whole_day = true;
+            r.removed = m_history[i].total;
+            r.old_total = m_history[i].total;
+            r.new_total = 0;
+            m_history.erase(m_history.begin() + static_cast<std::ptrdiff_t>(i));
+            m_dirty = true;
+            return r;
+        }
+        return r;  // 未命中：found=false
+    }
+private:
+    // 加锁版核心实现：调用方须已持有 m_mtx 且已执行 RolloverIfNeeded。
+    // 今日按小时段的等比扣减算法在这里，历史日整日删除见 DeleteByDate。
+    long long DeleteHourRangeLocked(int h1, int h2, bool reset_speed) {
         if (h1 > h2) { int t = h1; h1 = h2; h2 = t; }   // 倒序输入自动交换
         if (h1 < 0) h1 = 0;
         if (h2 > 23) h2 = 23;
@@ -135,6 +186,16 @@ public:
         }
         m_dirty = true;
         return removed;
+    }
+
+public:
+    // 只读：列出 history 里已有的全部日期（供菜单提示“哪些天有记录”）。
+    std::vector<std::string> HistoryDates() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        std::vector<std::string> out;
+        out.reserve(m_history.size());
+        for (const auto& r : m_history) out.push_back(r.date);
+        return out;
     }
 
     void Flush() {

@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "WeaselServerApp.h"
 #include <atomic>
+#include <cstdio>
 #include <cwchar>
 #include <filesystem>
 #include <string>
@@ -155,18 +156,138 @@ static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
   return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-// —— 输入统计·删除指定时段数据（小时精度，仅今日）——
+// —— 输入统计·删除指定时段数据（按日期；今日精确到小时，历史日整日）——
 // 菜单点击 → detached 线程弹输入对话框 → 校验起止小时（0~23，含首尾）→
 // WeaselStats::DeleteHourRange → Flush → 结果弹窗。
 // 对话框模板在运行时拼装（DLGTEMPLATE），不改 .rc 对话框资源、不需多语言资源块；
 // 文本与「输入统计」汇总弹窗一致，固定简体中文。
 
 struct StatsDeleteCtx {
+  std::string date;      // 归一化后的 YYYY-MM-DD
   int hour_begin = -1;
   int hour_end = -1;
   bool reset_speed = true;
   bool confirmed = false;
 };
+
+// 归一化日期输入 → "YYYY-MM-DD"。允许的写法（宽容但校验范围）：
+//   2026-12-05 / 2026/12/5 / 2026.12.05 / 20261205 / 12-05（自动补当年）
+// 返回 false 表示格式或日期非法（月份 1~12、日 1~31 且不超过当月天数）。
+static bool NormalizeDateInput(const std::wstring& in, std::string& out) {
+  std::wstring s;
+  for (wchar_t c : in) {
+    if (c == L' ' || c == L'\t') continue;
+    s.push_back(c);
+  }
+  if (s.empty()) return false;
+  auto is_digit = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
+
+  int y = 0, m = 0, d = 0;
+  size_t sep = s.find_first_not_of(L"0123456789");
+  if (sep == std::wstring::npos) {
+    // 纯数字：YYYYMMDD（8 位）或 MMDD（4 位，当年）
+    int v = 0;
+    for (wchar_t c : s) {
+      if (!is_digit(c)) return false;
+      v = v * 10 + (c - L'0');
+      if (v > 99999999) return false;
+    }
+    if (s.size() == 8) {
+      y = v / 10000;
+      m = (v / 100) % 100;
+      d = v % 100;
+    } else if (s.size() == 4) {
+      SYSTEMTIME st;
+      ::GetLocalTime(&st);
+      y = st.wYear;
+      m = v / 100;
+      d = v % 100;
+    } else {
+      return false;
+    }
+  } else {
+    // 带分隔符：统一按非数字切分
+    std::vector<int> parts;
+    std::wstring cur;
+    for (wchar_t c : s) {
+      if (is_digit(c)) {
+        cur.push_back(c);
+      } else if (c == L'-' || c == L'/' || c == L'.') {
+        if (cur.empty()) return false;
+        parts.push_back(std::stoi(cur));
+        cur.clear();
+      } else {
+        return false;
+      }
+    }
+    if (cur.empty()) return false;
+    parts.push_back(std::stoi(cur));
+    if (parts.size() == 3) {
+      y = parts[0];
+      m = parts[1];
+      d = parts[2];
+    } else if (parts.size() == 2) {  // M-D → 当年
+      SYSTEMTIME st;
+      ::GetLocalTime(&st);
+      y = st.wYear;
+      m = parts[0];
+      d = parts[1];
+    } else {
+      return false;
+    }
+  }
+
+  if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  static const int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  int dim = kDays[m - 1];
+  bool leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+  if (m == 2 && leap) dim = 29;
+  if (d > dim) return false;
+
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d", y, m, d);
+  out = buf;
+  return true;
+}
+
+// 今日日期字符串（与落盘 date 字段同格式），用于对话框预填。
+static std::string TodayDateStr() {
+  SYSTEMTIME st;
+  ::GetLocalTime(&st);
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+  return std::string(buf);
+}
+
+// UTF-8/ASCII → wide（仅用于日期这类纯数字串）。
+static std::wstring ToWide(const std::string& s) {
+  int n = ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+  if (n <= 1) return std::wstring();
+  std::wstring out(static_cast<size_t>(n - 1), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &out[0], n);
+  return out;
+}
+
+// 读取小时输入框：留空 → def；非 0~23 整数 → false。
+static bool ParseOptionalHour(HWND hdlg, int id, int def, int& out) {
+  wchar_t buf[32] = {0};
+  ::GetDlgItemTextW(hdlg, id, buf, 32);
+  bool empty = true;
+  for (const wchar_t* p = buf; *p; ++p) {
+    if (*p != L' ' && *p != L'\t') {
+      empty = false;
+      break;
+    }
+  }
+  if (empty) {
+    out = def;
+    return true;
+  }
+  int v = 0;
+  if (swscanf_s(buf, L"%d", &v) != 1 || v < 0 || v > 23) return false;
+  out = v;
+  return true;
+}
 
 // 流式写入 DLGTEMPLATE：本质是按布局规则排布的 WORD 序列（DWORD 对齐）。
 class DialogTemplateStream {
@@ -214,41 +335,51 @@ static void BuildStatsDeleteTemplate(std::vector<WORD>& w) {
   t.Dword(WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER |
           DS_SETFONT);
   t.Dword(0);  // dwExtendedStyle
-  t.Word(8);   // 控件数
+  t.Word(10);  // 控件数
   t.Word(10);
   t.Word(10);
   t.Word(180);
-  t.Word(100);  // x y cx cy（DLU，DS_CENTER 生效时 x/y 仅占位）
+  t.Word(128);  // x y cx cy（DLU，DS_CENTER 生效时 x/y 仅占位）
   t.Word(0);    // 菜单：无
   t.Word(0);    // 类：默认对话框类
   t.Str(L"删除指定时段的输入数据");
   t.Word(9);
   t.Str(L"Microsoft YaHei UI");  // DS_SETFONT 字体
-  t.Item(WS_CHILD | WS_VISIBLE, 10, 10, 76, 9, 0, 0x0082, L"开始小时 (0~23)：");
+  t.Item(WS_CHILD | WS_VISIBLE, 10, 10, 76, 9, 0, 0x0082,
+         L"日期 (YYYY-MM-DD)：");
   t.Item(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WS_GROUP |
              ES_AUTOHSCROLL,
-         90, 8, 30, 13, 1001, 0x0081, L"");
-  t.Item(WS_CHILD | WS_VISIBLE, 10, 27, 76, 9, 0, 0x0082, L"结束小时 (0~23)：");
+         90, 8, 60, 13, 1004, 0x0081, L"");
+  t.Item(WS_CHILD | WS_VISIBLE, 10, 30, 76, 9, 0, 0x0082, L"开始小时 (0~23)：");
   t.Item(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 90,
-         25, 30, 13, 1002, 0x0081, L"");
-  t.Item(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 10, 43, 162, 10,
+         28, 30, 13, 1001, 0x0081, L"");
+  t.Item(WS_CHILD | WS_VISIBLE, 10, 50, 76, 9, 0, 0x0082, L"结束小时 (0~23)：");
+  t.Item(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 90,
+         48, 30, 13, 1002, 0x0081, L"");
+  t.Item(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 10, 68, 162, 10,
          1003, 0x0080, L"同时清零今日最快速度");
-  t.Item(WS_CHILD | WS_VISIBLE, 10, 57, 162, 9, 0, 0x0082,
-         L"仅删除今日数据，起止小时均含；更正字数不变。");
+  t.Item(WS_CHILD | WS_VISIBLE, 10, 82, 166, 20, 0, 0x0082,
+         L"历史日期无小时明细，将整日删除。\n小时段仅对今日生效。");
   t.Item(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_DEFPUSHBUTTON, 36,
-         78, 50, 14, IDOK, 0x0080, L"确定");
-  t.Item(WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 96, 78, 50, 14, IDCANCEL,
+         106, 50, 14, IDOK, 0x0080, L"确定");
+  t.Item(WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 96, 106, 50, 14, IDCANCEL,
          0x0080, L"取消");
 }
 
 static INT_PTR CALLBACK StatsDeleteDlgProc(HWND hdlg, UINT msg, WPARAM wparam,
                                            LPARAM lparam) {
   switch (msg) {
-    case WM_INITDIALOG:
+    case WM_INITDIALOG: {
       ::SetWindowLongPtrW(hdlg, GWLP_USERDATA, static_cast<LONG_PTR>(lparam));
       ::SendDlgItemMessageW(hdlg, 1003, BM_SETCHECK, BST_CHECKED, 0);
-      ::SetFocus(::GetDlgItem(hdlg, 1001));
+      // 预填：日期=今日，小时段=0~23（留空也按整日处理）
+      std::wstring today = ToWide(TodayDateStr());
+      ::SetDlgItemTextW(hdlg, 1004, today.c_str());
+      ::SetDlgItemTextW(hdlg, 1001, L"0");
+      ::SetDlgItemTextW(hdlg, 1002, L"23");
+      ::SetFocus(::GetDlgItem(hdlg, 1004));
       return FALSE;  // 焦点已自行设置
+    }
     case WM_COMMAND: {
       const WORD id = LOWORD(wparam);
       if (id != IDOK && id != IDCANCEL)
@@ -256,19 +387,29 @@ static INT_PTR CALLBACK StatsDeleteDlgProc(HWND hdlg, UINT msg, WPARAM wparam,
       auto* ctx = reinterpret_cast<StatsDeleteCtx*>(
           ::GetWindowLongPtrW(hdlg, GWLP_USERDATA));
       if (id == IDOK) {
-        wchar_t buf[16] = {0};
-        int hb = -1, he = -1;
-        ::GetDlgItemTextW(hdlg, 1001, buf, 16);
-        if (swscanf_s(buf, L"%d", &hb) != 1 || hb < 0 || hb > 23) {
-          ::MessageBoxW(hdlg, L"开始小时须为 0~23 的整数。", L"输入有误",
-                        MB_OK | MB_ICONWARNING);
+        wchar_t buf[32] = {0};
+        // 1) 日期
+        ::GetDlgItemTextW(hdlg, 1004, buf, 32);
+        std::string date;
+        if (!NormalizeDateInput(buf, date)) {
+          ::MessageBoxW(hdlg,
+                        L"日期格式无法识别，请用 YYYY-MM-DD（如 2026-12-05），\n"
+                        L"也接受 2026/12/5、20261205、12-05（自动补当年）。",
+                        L"输入有误", MB_OK | MB_ICONWARNING);
+          ::SetFocus(::GetDlgItem(hdlg, 1004));
+          return TRUE;
+        }
+        // 2) 小时段：留空 = 全时段（开始 0 / 结束 23）
+        int hb = 0, he = 23;
+        if (!ParseOptionalHour(hdlg, 1001, 0, hb)) {
+          ::MessageBoxW(hdlg, L"开始小时须为 0~23 的整数（留空表示 0）。",
+                        L"输入有误", MB_OK | MB_ICONWARNING);
           ::SetFocus(::GetDlgItem(hdlg, 1001));
           return TRUE;
         }
-        ::GetDlgItemTextW(hdlg, 1002, buf, 16);
-        if (swscanf_s(buf, L"%d", &he) != 1 || he < 0 || he > 23) {
-          ::MessageBoxW(hdlg, L"结束小时须为 0~23 的整数。", L"输入有误",
-                        MB_OK | MB_ICONWARNING);
+        if (!ParseOptionalHour(hdlg, 1002, 23, he)) {
+          ::MessageBoxW(hdlg, L"结束小时须为 0~23 的整数（留空表示 23）。",
+                        L"输入有误", MB_OK | MB_ICONWARNING);
           ::SetFocus(::GetDlgItem(hdlg, 1002));
           return TRUE;
         }
@@ -277,6 +418,7 @@ static INT_PTR CALLBACK StatsDeleteDlgProc(HWND hdlg, UINT msg, WPARAM wparam,
           hb = he;
           he = t;  // 倒序输入自动交换
         }
+        ctx->date = date;
         ctx->hour_begin = hb;
         ctx->hour_end = he;
         ctx->reset_speed = ::SendDlgItemMessageW(hdlg, 1003, BM_GETCHECK, 0,
@@ -434,7 +576,8 @@ void WeaselServerApp::SetupMenuHandlers() {
     WeaselServerApp::ShowInfoBoxInForeground(msg, L"输入统计");
     return true;
   });
-  // 删除指定时段数据（小时精度，仅今日）：detached 线程 + AttachThreadInput 同款
+  // 删除指定时段数据（按日期选择；今日可精确到小时，历史日只有日级聚合）：
+  // detached 线程 + AttachThreadInput 同款
   // 模式弹输入对话框，不阻塞 IPC/RPC 线程；确认后改内存态并立即 Flush 落盘。
   m_server.AddMenuHandler(ID_WEASELTRAY_STATS_DELETE, []() {
     std::thread([]() {
@@ -456,23 +599,42 @@ void WeaselServerApp::SetupMenuHandlers() {
       dialog_open = false;
       if (!ctx.confirmed)
         return;
-      const long long removed = WeaselStats::instance().DeleteHourRange(
-          ctx.hour_begin, ctx.hour_end, ctx.reset_speed);
+      const WeaselStats::DeleteResult r = WeaselStats::instance().DeleteByDate(
+          ctx.date, ctx.hour_begin, ctx.hour_end, ctx.reset_speed);
       WeaselStats::instance().Flush();
       WeaselStats::Snapshot snap;
       WeaselStats::instance().SnapshotCurrent(snap);
+      const std::wstring wdate = ToWide(ctx.date);
+      const bool is_today = (ctx.date == TodayDateStr());
       wchar_t range[32];
       swprintf_s(range, L"%02d:00~%02d:59", ctx.hour_begin, ctx.hour_end);
       std::wstring msg;
-      if (removed <= 0) {
-        msg = std::wstring(L"今日 ") + range + L" 没有输入记录，未做修改。";
+      if (!r.found) {
+        msg = wdate + L" 没有输入记录，未做修改。";
+        // 顺手列出最近有记录的日期，避免用户瞎猜
+        std::vector<std::string> dates = WeaselStats::instance().HistoryDates();
+        if (!dates.empty()) {
+          msg += L"\n────────────────\n最近有记录的日期（最新 5 天）：";
+          size_t shown = 0;
+          for (size_t i = dates.size(); i > 0 && shown < 5; --i, ++shown)
+            msg += L"\n  " + ToWide(dates[i - 1]);
+        }
+        msg += L"\n今日（" + ToWide(TodayDateStr()) + L"）已有记录：" +
+               std::to_wstring(snap.total) + L" 码点";
+      } else if (r.whole_day && !is_today) {
+        msg = L"已删除 " + wdate + L" 整日数据。\n────────────────\n";
+        msg += L"删除码点数 : " + std::to_wstring(r.removed) + L"\n";
+        msg += L"（该日只有日级统计、没有小时分布，故整日删除）";
+      } else if (r.removed <= 0) {
+        msg = wdate + L" " + range + L" 没有输入记录，未做修改。";
       } else {
-        msg = std::wstring(L"已删除今日 ") + range + L" 的输入数据。\n────────────────\n";
-        msg += L"删除码点数 : " + std::to_wstring(removed) + L"\n";
-        msg += L"今日总录入 : " + std::to_wstring(snap.total) + L"\n";
-        msg += L"今日净录入 : " + std::to_wstring(snap.netTotal) + L"\n";
+        msg = L"已删除 " + wdate + L" " + range + L" 的输入数据。\n────────────────\n";
+        msg += L"删除码点数 : " + std::to_wstring(r.removed) + L"\n";
+        msg += L"当日总录入 : " + std::to_wstring(r.old_total) + L" → " +
+               std::to_wstring(r.new_total) + L"\n";
+        msg += L"当日净录入 : " + std::to_wstring(snap.netTotal) + L"\n";
         if (ctx.reset_speed)
-          msg += L"今日最快速度已清零（正常打字后重新累计）";
+          msg += L"当日最快速度已清零（正常打字后重新累计）";
       }
       WeaselServerApp::ShowInfoBoxInForeground(msg, L"输入统计");
     }).detach();
