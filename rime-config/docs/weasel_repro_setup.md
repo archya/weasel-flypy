@@ -652,12 +652,11 @@ translator:
 
 **回滚**：`git revert ffc67fe 290299d` 后 `build.bat weasel`；配置零改动。
 
-**踩坑（2026-12-09 修）**：首版运行时 DLGTEMPLATE 有两个致命缺陷，`CreateDialogIndirectParamW` 对 ≥2 个控件的模板**静默返回 NULL 且 `GetLastError()==0`**，表现为「点菜单毫无反应」（单控件时因读越界内存侥幸成功，掩盖了问题）：
+**踩坑（2026-12-09 修，提交 `5e6ba1a`）**：首版运行时 DLGTEMPLATE 的控件**对齐单位算错**——代码写 `while (words.size() & 0x3) Word(0)`，即补齐到 4 个 WORD（8 字节）；规范要求的是 **DWORD 对齐（4 字节，word 下标为偶数）**，多补的填充字让 `CreateDialogIndirectParamW` 的解析器错位。后果是**静默失败**：≥2 个控件的模板一律返回 NULL 且 `GetLastError()==0`，单控件因后面没有数据可错位而侥幸成功，把问题掩盖了两轮 —— 用户侧看到的就是「点菜单毫无反应」。
 
-1. 每个 `DLGITEMTEMPLATE` 的标题之后必须有一个 `cbCreationData` WORD（无附加数据写 0），漏写会让解析器把**下一个控件的 style 低字**当作创建数据长度，控件之间全部错位；
-2. 控件起始的对齐单位是 **DWORD（4 字节，即 word 下标为偶数）**，不是 4 个 word（8 字节）——多补的填充字同样导致错位。
+同一函数的另一个易错点（本仓库代码原本是对的，写在这里防回归）：每个 `DLGITEMTEMPLATE` 标题之后必须跟一个 `cbCreationData` WORD（无附加数据写 0），漏掉会让解析器把**下一个控件的 style 低字**当成创建数据长度。
 
-定位方法（可复用）：用 `rc.exe` 把同一对话框写成 `.rc` 编成资源 DLL，`FindResourceW(hmod, MAKEINTRESOURCE(1), MAKEINTRESOURCE(5))`（**RT_DIALOG=5**，不是 4）取出字节逐字段走查，与自己的流逐字比对；再把自建模板 dump 成二进制由 Python 独立解析，要求「控件数 == cdit、字节精确消费、每个 cb=0」。视觉验收用 `output/verify_tools/stats_delete_test/preview_dialog.cpp`（显示对话框 + `PrintWindow(PW_RENDERFULLCONTENT)`+屏幕 BitBlt 存 BMP）。前述 `ffc67fe` 的 `LPCDLGTEMPLATE` 强转只解决 C2664 编译错误，不是本次运行期失败的根因。
+定位方法（可复用）：用 `rc.exe` 把同一对话框写成 `.rc` 编成资源 DLL，`FindResourceW(hmod, MAKEINTRESOURCE(1), MAKEINTRESOURCE(5))`（**RT_DIALOG=5**，不是 4）取字节逐字段走查，与自己的流逐字比对；再把自建模板 dump 成二进制由 Python 独立解析，要求「控件数 == cdit、字节精确消费、每个 cb=0」。视觉验收用 `output/verify_tools/stats_delete_test/preview_dialog.cpp`（显示对话框 + `PrintWindow(PW_RENDERFULLCONTENT)` + 屏幕 BitBlt 存 BMP）。另注：`ffc67fe` 的 `LPCDLGTEMPLATE` 强转只解决 C2664 编译错误，与本次运行期失败无关。
 
 ## 附录：本机当前状态（记录于 2026-11-30）
 
