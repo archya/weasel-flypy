@@ -57,7 +57,7 @@
 
 ## 三、定制点一览
 
-> 完整 **19 项**功能清单（按实现顺序编号，附提交依据）见[仓库首页 README](https://github.com/archya/weasel-flypy#本版新增功能)。
+> 完整 **20 项**功能清单（按实现顺序编号，附提交依据）见[仓库首页 README](https://github.com/archya/weasel-flypy#本版新增功能)。
 > 本节按「改哪里」重新组织，便于定位。
 
 ### 配置级（本目录即可生效）
