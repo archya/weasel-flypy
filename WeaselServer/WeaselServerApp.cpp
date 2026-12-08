@@ -184,10 +184,17 @@ class DialogTemplateStream {
     } while (*s++);
   }
   // 追加一个控件；class 用 0xFFFF + 原子序号（0x0080 BUTTON / 0x0081 EDIT /
-  // 0x0082 STATIC），title 为内联字符串（可为空串），无附加创建数据。
+  // 0x0082 STATIC），title 为内联字符串（可为空串）。
+  // 布局严格照 DLGITEMTEMPLATE 规范：style/exStyle(各 DWORD) + x,y,cx,cy + id +
+  // class(0xFFFF+序号) + title(含结尾 NUL) + cbCreationData(WORD) + 对齐填充。
+  // 两个易错点（曾导致 CreateDialogIndirectParamW 静默返回 NULL）：
+  //   1) 标题后的 cbCreationData 必须写一个 0，漏了会用下一个控件的 style 低字
+  //      当时长解析，控件之间错位；单控件读越界侥幸成功，≥2 个必失败。
+  //   2) 对齐单位是 4 字节（word 下标为偶数），不是 4 个 word（8 字节）——多补的
+  //      填充同样会让解析器错位。
   void Item(DWORD style, int x, int y, int cx, int cy, WORD id, WORD cls,
             const wchar_t* title) {
-    while (words.size() & 0x3) Word(0);  // DWORD 对齐
+    while (words.size() & 0x1) Word(0);  // 4 字节（DWORD）对齐
     Dword(style);
     Dword(0);  // dwExtendedStyle
     Word(static_cast<WORD>(x));
@@ -198,7 +205,7 @@ class DialogTemplateStream {
     Word(0xFFFF);
     Word(cls);
     Str(title);
-    Word(0);
+    Word(0);  // cbCreationData：无附加创建数据
   }
 };
 
