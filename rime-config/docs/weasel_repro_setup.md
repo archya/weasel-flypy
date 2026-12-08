@@ -652,6 +652,13 @@ translator:
 
 **回滚**：`git revert ffc67fe 290299d` 后 `build.bat weasel`；配置零改动。
 
+**踩坑（2026-12-09 修）**：首版运行时 DLGTEMPLATE 有两个致命缺陷，`CreateDialogIndirectParamW` 对 ≥2 个控件的模板**静默返回 NULL 且 `GetLastError()==0`**，表现为「点菜单毫无反应」（单控件时因读越界内存侥幸成功，掩盖了问题）：
+
+1. 每个 `DLGITEMTEMPLATE` 的标题之后必须有一个 `cbCreationData` WORD（无附加数据写 0），漏写会让解析器把**下一个控件的 style 低字**当作创建数据长度，控件之间全部错位；
+2. 控件起始的对齐单位是 **DWORD（4 字节，即 word 下标为偶数）**，不是 4 个 word（8 字节）——多补的填充字同样导致错位。
+
+定位方法（可复用）：用 `rc.exe` 把同一对话框写成 `.rc` 编成资源 DLL，`FindResourceW(hmod, MAKEINTRESOURCE(1), MAKEINTRESOURCE(5))`（**RT_DIALOG=5**，不是 4）取出字节逐字段走查，与自己的流逐字比对；再把自建模板 dump 成二进制由 Python 独立解析，要求「控件数 == cdit、字节精确消费、每个 cb=0」。视觉验收用 `output/verify_tools/stats_delete_test/preview_dialog.cpp`（显示对话框 + `PrintWindow(PW_RENDERFULLCONTENT)`+屏幕 BitBlt 存 BMP）。前述 `ffc67fe` 的 `LPCDLGTEMPLATE` 强转只解决 C2664 编译错误，不是本次运行期失败的根因。
+
 ## 附录：本机当前状态（记录于 2026-11-30）
 
 > 本节为 11-30 的历史快照；当前 HEAD、二进制版本与部署状态见 §十二「编译验证」。
