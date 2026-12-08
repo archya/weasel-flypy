@@ -441,9 +441,10 @@ void WeaselServerApp::SetupMenuHandlers() {
       std::vector<WORD> tpl_words;
       BuildStatsDeleteTemplate(tpl_words);
       StatsDeleteCtx ctx;
-      ::DialogBoxIndirectParamW(::GetModuleHandle(nullptr), tpl_words.data(),
-                                nullptr, StatsDeleteDlgProc,
-                                reinterpret_cast<LPARAM>(&ctx));
+      ::DialogBoxIndirectParamW(
+          ::GetModuleHandle(nullptr),
+          reinterpret_cast<LPCDLGTEMPLATE>(tpl_words.data()), nullptr,
+          StatsDeleteDlgProc, reinterpret_cast<LPARAM>(&ctx));
       if (fg_tid && fg_tid != my_tid) ::AttachThreadInput(my_tid, fg_tid, FALSE);
       dialog_open = false;
       if (!ctx.confirmed)
