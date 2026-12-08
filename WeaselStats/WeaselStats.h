@@ -85,6 +85,58 @@ public:
         for (int h = 0; h < 24; ++h) out.hourly[h] = m_hourly[h];
     }
 
+    // 托盘菜单「删除指定时段数据」：删除今日 [h1, h2]（含首尾）小时段的输入记录，
+    // 返回删除的码点数（0 表示该时段无记录，未做修改）。仅支持今日——历史日没有
+    // 小时分布，跨日时先按 RolloverIfNeeded 归档再删。
+    // 5 桶没有小时维度，无法精确扣除 → 按删除占比等比例扣减，floor 余差从最大桶补扣，
+    // 保持「Σ5桶 == total == Σhourly」不变量（与 weasel_stats_tools/delete_stats.py 同一算法）。
+    // 更正字数无小时维度，保持不变（净录入 = total - correctedChars 随之重算）。
+    // 最快速度是全天 30s 窗口的峰值，无法按小时拆分：reset_speed=true 时清零当日峰值并
+    // 清空速度窗口（避免窗口内旧样本在下一次 Add 时把峰值重新抬回去）；false 时原样保留。
+    long long DeleteHourRange(int h1, int h2, bool reset_speed) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        RolloverIfNeeded();
+        if (h1 > h2) { int t = h1; h1 = h2; h2 = t; }   // 倒序输入自动交换
+        if (h1 < 0) h1 = 0;
+        if (h2 > 23) h2 = 23;
+        long long removed = 0;
+        for (int h = h1; h <= h2; ++h) removed += m_hourly[h];
+        if (removed <= 0) return 0;
+        long long old_total = m_total;
+        long long new_total = old_total - removed;
+        if (new_total < 0) new_total = 0;               // 理论不触发（Σhourly == total）
+        long long b[5] = { m_chinese, m_english, m_digit, m_punct, m_other };
+        long long bsum = 0;
+        for (int k = 0; k < 5; ++k) bsum += b[k];
+        if (bsum > 0) {
+            for (int k = 0; k < 5; ++k) {
+                long long cut = b[k] * removed / bsum;  // 等比例扣减（floor）
+                if (cut > b[k]) cut = b[k];             // 防御：扣到不小于 0
+                b[k] -= cut;
+            }
+            long long sum = 0;                          // floor 余差 → 从最大桶补扣
+            for (int k = 0; k < 5; ++k) sum += b[k];
+            long long drift = sum - new_total;
+            while (drift > 0) {
+                int big = 0;
+                for (int k = 1; k < 5; ++k) if (b[k] > b[big]) big = k;
+                if (b[big] <= 0) break;                 // 全为 0 时放弃（极端脏数据兜底）
+                --b[big];
+                --drift;
+            }
+        }
+        m_chinese = b[0]; m_english = b[1]; m_digit = b[2]; m_punct = b[3]; m_other = b[4];
+        m_total = new_total;
+        for (int h = h1; h <= h2; ++h) m_hourly[h] = 0;
+        if (reset_speed) {
+            m_maxSpeedCPM = m_maxSpeedCPMCn = 0;
+            m_maxSpeedNet = m_maxSpeedNetCn = 0;
+            m_recent.clear();   // 窗口样本同属被清理时段，避免下次 Add 重算时峰值回弹
+        }
+        m_dirty = true;
+        return removed;
+    }
+
     void Flush() {
         std::unique_lock<std::mutex> lk(m_mtx);  // A6：与 Add 共用锁，保证快照一致
         if (!m_dirty) return;                     // 无新数据则跳过写盘（与注释一致，减少无谓 I/O）

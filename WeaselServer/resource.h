@@ -29,6 +29,7 @@
 #define ID_WEASELTRAY_LOGDIR            40016
 #define ID_WEASELTRAY_STATS             40017
 #define ID_WEASELTRAY_TOGGLE_ASCII      40018
+#define ID_WEASELTRAY_STATS_DELETE      40019
 
 // Next default values for new objects
 // 

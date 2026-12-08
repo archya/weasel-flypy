@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "WeaselServerApp.h"
+#include <atomic>
+#include <cwchar>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -153,6 +155,137 @@ static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
   return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// —— 输入统计·删除指定时段数据（小时精度，仅今日）——
+// 菜单点击 → detached 线程弹输入对话框 → 校验起止小时（0~23，含首尾）→
+// WeaselStats::DeleteHourRange → Flush → 结果弹窗。
+// 对话框模板在运行时拼装（DLGTEMPLATE），不改 .rc 对话框资源、不需多语言资源块；
+// 文本与「输入统计」汇总弹窗一致，固定简体中文。
+
+struct StatsDeleteCtx {
+  int hour_begin = -1;
+  int hour_end = -1;
+  bool reset_speed = true;
+  bool confirmed = false;
+};
+
+// 流式写入 DLGTEMPLATE：本质是按布局规则排布的 WORD 序列（DWORD 对齐）。
+class DialogTemplateStream {
+ public:
+  std::vector<WORD>& words;
+  explicit DialogTemplateStream(std::vector<WORD>& w) : words(w) {}
+  void Word(WORD v) { words.push_back(v); }
+  void Dword(DWORD v) {
+    Word(LOWORD(v));
+    Word(HIWORD(v));
+  }
+  void Str(const wchar_t* s) {
+    do {
+      Word(static_cast<WORD>(*s));
+    } while (*s++);
+  }
+  // 追加一个控件；class 用 0xFFFF + 原子序号（0x0080 BUTTON / 0x0081 EDIT /
+  // 0x0082 STATIC），title 为内联字符串（可为空串），无附加创建数据。
+  void Item(DWORD style, int x, int y, int cx, int cy, WORD id, WORD cls,
+            const wchar_t* title) {
+    while (words.size() & 0x3) Word(0);  // DWORD 对齐
+    Dword(style);
+    Dword(0);  // dwExtendedStyle
+    Word(static_cast<WORD>(x));
+    Word(static_cast<WORD>(y));
+    Word(static_cast<WORD>(cx));
+    Word(static_cast<WORD>(cy));
+    Word(id);
+    Word(0xFFFF);
+    Word(cls);
+    Str(title);
+    Word(0);
+  }
+};
+
+static void BuildStatsDeleteTemplate(std::vector<WORD>& w) {
+  DialogTemplateStream t(w);
+  t.Dword(WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER |
+          DS_SETFONT);
+  t.Dword(0);  // dwExtendedStyle
+  t.Word(8);   // 控件数
+  t.Word(10);
+  t.Word(10);
+  t.Word(180);
+  t.Word(100);  // x y cx cy（DLU，DS_CENTER 生效时 x/y 仅占位）
+  t.Word(0);    // 菜单：无
+  t.Word(0);    // 类：默认对话框类
+  t.Str(L"删除指定时段的输入数据");
+  t.Word(9);
+  t.Str(L"Microsoft YaHei UI");  // DS_SETFONT 字体
+  t.Item(WS_CHILD | WS_VISIBLE, 10, 10, 76, 9, 0, 0x0082, L"开始小时 (0~23)：");
+  t.Item(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WS_GROUP |
+             ES_AUTOHSCROLL,
+         90, 8, 30, 13, 1001, 0x0081, L"");
+  t.Item(WS_CHILD | WS_VISIBLE, 10, 27, 76, 9, 0, 0x0082, L"结束小时 (0~23)：");
+  t.Item(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 90,
+         25, 30, 13, 1002, 0x0081, L"");
+  t.Item(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 10, 43, 162, 10,
+         1003, 0x0080, L"同时清零今日最快速度");
+  t.Item(WS_CHILD | WS_VISIBLE, 10, 57, 162, 9, 0, 0x0082,
+         L"仅删除今日数据，起止小时均含；更正字数不变。");
+  t.Item(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_DEFPUSHBUTTON, 36,
+         78, 50, 14, IDOK, 0x0080, L"确定");
+  t.Item(WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 96, 78, 50, 14, IDCANCEL,
+         0x0080, L"取消");
+}
+
+static INT_PTR CALLBACK StatsDeleteDlgProc(HWND hdlg, UINT msg, WPARAM wparam,
+                                           LPARAM lparam) {
+  switch (msg) {
+    case WM_INITDIALOG:
+      ::SetWindowLongPtrW(hdlg, GWLP_USERDATA, static_cast<LONG_PTR>(lparam));
+      ::SendDlgItemMessageW(hdlg, 1003, BM_SETCHECK, BST_CHECKED, 0);
+      ::SetFocus(::GetDlgItem(hdlg, 1001));
+      return FALSE;  // 焦点已自行设置
+    case WM_COMMAND: {
+      const WORD id = LOWORD(wparam);
+      if (id != IDOK && id != IDCANCEL)
+        break;
+      auto* ctx = reinterpret_cast<StatsDeleteCtx*>(
+          ::GetWindowLongPtrW(hdlg, GWLP_USERDATA));
+      if (id == IDOK) {
+        wchar_t buf[16] = {0};
+        int hb = -1, he = -1;
+        ::GetDlgItemTextW(hdlg, 1001, buf, 16);
+        if (swscanf_s(buf, L"%d", &hb) != 1 || hb < 0 || hb > 23) {
+          ::MessageBoxW(hdlg, L"开始小时须为 0~23 的整数。", L"输入有误",
+                        MB_OK | MB_ICONWARNING);
+          ::SetFocus(::GetDlgItem(hdlg, 1001));
+          return TRUE;
+        }
+        ::GetDlgItemTextW(hdlg, 1002, buf, 16);
+        if (swscanf_s(buf, L"%d", &he) != 1 || he < 0 || he > 23) {
+          ::MessageBoxW(hdlg, L"结束小时须为 0~23 的整数。", L"输入有误",
+                        MB_OK | MB_ICONWARNING);
+          ::SetFocus(::GetDlgItem(hdlg, 1002));
+          return TRUE;
+        }
+        if (hb > he) {
+          int t = hb;
+          hb = he;
+          he = t;  // 倒序输入自动交换
+        }
+        ctx->hour_begin = hb;
+        ctx->hour_end = he;
+        ctx->reset_speed = ::SendDlgItemMessageW(hdlg, 1003, BM_GETCHECK, 0,
+                                                 0) == BST_CHECKED;
+        ctx->confirmed = true;
+      }
+      ::EndDialog(hdlg, id);
+      return TRUE;
+    }
+    case WM_CLOSE:
+      ::EndDialog(hdlg, IDCANCEL);
+      return TRUE;
+  }
+  return FALSE;
+}
+
 WeaselServerApp::WeaselServerApp()
     : m_handler(std::make_unique<RimeWithWeaselHandler>(&m_ui)),
       tray_icon(m_ui) {
@@ -292,6 +425,49 @@ void WeaselServerApp::SetupMenuHandlers() {
     for (int h = 0; h < 24; ++h) if (snap.hourly[h] > peak) peak = snap.hourly[h];
     msg += L"时段峰值   : " + std::to_wstring(peak) + L" 字/小时";
     WeaselServerApp::ShowInfoBoxInForeground(msg, L"输入统计");
+    return true;
+  });
+  // 删除指定时段数据（小时精度，仅今日）：detached 线程 + AttachThreadInput 同款
+  // 模式弹输入对话框，不阻塞 IPC/RPC 线程；确认后改内存态并立即 Flush 落盘。
+  m_server.AddMenuHandler(ID_WEASELTRAY_STATS_DELETE, []() {
+    std::thread([]() {
+      static std::atomic<bool> dialog_open{false};  // 防重复点击叠出多个对话框
+      if (dialog_open.exchange(true))
+        return;
+      HWND fg = ::GetForegroundWindow();
+      DWORD fg_tid = fg ? ::GetWindowThreadProcessId(fg, nullptr) : 0;
+      DWORD my_tid = ::GetCurrentThreadId();
+      if (fg_tid && fg_tid != my_tid) ::AttachThreadInput(my_tid, fg_tid, TRUE);
+      std::vector<WORD> tpl_words;
+      BuildStatsDeleteTemplate(tpl_words);
+      StatsDeleteCtx ctx;
+      ::DialogBoxIndirectParamW(::GetModuleHandle(nullptr), tpl_words.data(),
+                                nullptr, StatsDeleteDlgProc,
+                                reinterpret_cast<LPARAM>(&ctx));
+      if (fg_tid && fg_tid != my_tid) ::AttachThreadInput(my_tid, fg_tid, FALSE);
+      dialog_open = false;
+      if (!ctx.confirmed)
+        return;
+      const long long removed = WeaselStats::instance().DeleteHourRange(
+          ctx.hour_begin, ctx.hour_end, ctx.reset_speed);
+      WeaselStats::instance().Flush();
+      WeaselStats::Snapshot snap;
+      WeaselStats::instance().SnapshotCurrent(snap);
+      wchar_t range[32];
+      swprintf_s(range, L"%02d:00~%02d:59", ctx.hour_begin, ctx.hour_end);
+      std::wstring msg;
+      if (removed <= 0) {
+        msg = std::wstring(L"今日 ") + range + L" 没有输入记录，未做修改。";
+      } else {
+        msg = std::wstring(L"已删除今日 ") + range + L" 的输入数据。\n────────────────\n";
+        msg += L"删除码点数 : " + std::to_wstring(removed) + L"\n";
+        msg += L"今日总录入 : " + std::to_wstring(snap.total) + L"\n";
+        msg += L"今日净录入 : " + std::to_wstring(snap.netTotal) + L"\n";
+        if (ctx.reset_speed)
+          msg += L"今日最快速度已清零（正常打字后重新累计）";
+      }
+      WeaselServerApp::ShowInfoBoxInForeground(msg, L"输入统计");
+    }).detach();
     return true;
   });
 }
