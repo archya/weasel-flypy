@@ -642,15 +642,15 @@ translator:
 
 ## 十三、托盘删除指定时段输入统计（2026-12-08，源码级）
 
-**功能**：托盘菜单「输入统计」下新增「删除指定时段数据 (D)...」（id 40019，三语言 .rc 均已加项）：输入起止小时（0~23，含首尾，倒序自动交换）删除今日该时段的输入记录；默认勾选「同时清零今日最快速度」。删除立即主动 Flush 落盘，并弹窗显示删除码点数与今日余量。
+**功能**：托盘菜单「输入统计」下新增「删除指定时段数据 (D)...」（id 40019，三语言 .rc 均已加项）：对话框首行为**日期**（预填今日，接受 `2026-12-05` / `2026/12/5` / `20261205` / `12-05` 当年），其后为起止小时（0~23，含首尾，**留空=全时段**，倒序自动交换）+「同时清零今日最快速度」。今日按小时段删除；**历史日整日删除**；日期无记录时弹窗列出最近 5 个有记录的日期。删除立即主动 Flush 落盘。
 
-**原理**：`WeaselStats::DeleteHourRange` 累加区间 `hourly[h]` 得删除码点数，按占比等比扣减五类桶（floor 余差从最大桶补扣），严格保持「Σ5桶 == total == Σhourly」不变量；`correctedChars` 无小时维度保持不变（净录入随之重算）；`reset_speed` 时清零四项当日峰值并清空 30s 速度窗口（防窗口旧样本在下一次 Add 时把峰值抬回去）。对话框为运行时拼装的 DLGTEMPLATE（免改 .rc 对话框资源、无多语言资源块），detached 线程 + AttachThreadInput 置前，与「输入统计」弹窗同款模式；重复点击用 atomic 守卫。配套的命令行/预演工具在仓库外的 `weasel_stats_tools/delete_stats.py`（支持历史日期整日删除与 dry-run，同款算法）。
+**原理**：统一入口 `WeaselStats::DeleteByDate(date, h1, h2, reset_speed)` → 命中今日时走 `DeleteHourRangeLocked`（累加区间 `hourly[h]` 得删除码点数，按占比等比扣减五类桶（floor 余差从最大桶补扣），严格保持「Σ5桶 == total == Σhourly」不变量；`correctedChars` 无小时维度保持不变（净录入随之重算）；`reset_speed` 时清零四项当日峰值并清空 30s 速度窗口（防窗口旧样本在下一次 Add 时把峰值抬回去）；命中历史日时直接从 `m_history` 删除该 `DayRecord`（历史只有日级聚合，故整日删），返回 `whole_day=true`；都未命中则 `found=false` 且不改任何数据。对话框为运行时拼装的 DLGTEMPLATE（免改 .rc 对话框资源、无多语言资源块），detached 线程 + AttachThreadInput 置前，与「输入统计」弹窗同款模式；重复点击用 atomic 守卫。配套的命令行/预演工具在仓库外的 `weasel_stats_tools/delete_stats.py`（支持历史日期整日删除与 dry-run，同款算法）。
 
-**边界**：仅今日——历史日只有日级聚合、无小时分布；删除是近似的（五类桶按占比分摊，非逐字精确）；删除区间含录入、更正发生在区间外时，当日净录入可能短暂为负（跨日归档时钳 0）；更细的按分钟删除需要逐键明细，现有聚合模型不支持，故按小时粒度。
+**边界**：小时粒度仅对今日生效——历史日只有日级聚合、无小时分布，只能整日删；删除是近似的（五类桶按占比分摊，非逐字精确）；删除区间含录入、更正发生在区间外时，当日净录入可能短暂为负（跨日归档时钳 0）；更细的按分钟删除需要逐键明细，现有聚合模型不支持，故按小时粒度。
 
-**验证**（2026-12-08，agent 本机）：离线单测 `output/verify_tools/stats_delete_test/`（stub `WeaselUserDataPath` 隔离真实数据，cl 直接编 `WeaselStats.h`）19 项断言全过：Load 回读、无命中不动、部分删除手算对照（800/210/55/120/35 −700 → 339/90/24/52/15）、倒序交换、越界裁剪、清零速度、Flush 落盘结构。`build.bat weasel` 两平台 0 错误，新改文件 0 警告；exe 内嵌版本 `0.17.4.76.ffc67fe`，PDB 含 `DeleteHourRange`/`StatsDeleteDlgProc` 符号；`_verify_menu.py` 枚举新 exe 确认三语言菜单均有 id 40019 新项。交互验收（托盘点菜单、输错值提示、删除结果弹窗）留待用户。
+**验证**（2026-12-08，agent 本机）：离线单测 `output/verify_tools/stats_delete_test/`（stub `WeaselUserDataPath` 隔离真实数据，cl 直接编 `WeaselStats.h`）27 项断言全过：Load 回读、无命中不动、部分删除手算对照（800/210/55/120/35 −700 → 339/90/24/52/15）、倒序交换、越界裁剪、清零速度、**DeleteByDate 四态（历史整日删/重复删 found=false/今日整日删/未来日期不误删）**、Flush 落盘结构；对话框模板 10 控件经二进制自解析「控件数==cdit、字节精确消费、每项 cb=0」并成功创建（8→10 控件无错位）。`build.bat weasel` 两平台 0 错误，新改文件 0 警告；exe 内嵌版本 `0.17.4.76.ffc67fe`，PDB 含 `DeleteHourRange`/`StatsDeleteDlgProc` 符号；`_verify_menu.py` 枚举新 exe 确认三语言菜单均有 id 40019 新项。交互验收（托盘点菜单、输错值提示、删除结果弹窗）留待用户。
 
-**回滚**：`git revert ffc67fe 290299d` 后 `build.bat weasel`；配置零改动。
+**回滚**：`git revert fe545f6 5e6ba1a ffc67fe 290299d` 后 `build.bat weasel`；配置零改动。
 
 **踩坑（2026-12-09 修，提交 `5e6ba1a`）**：首版运行时 DLGTEMPLATE 的控件**对齐单位算错**——代码写 `while (words.size() & 0x3) Word(0)`，即补齐到 4 个 WORD（8 字节）；规范要求的是 **DWORD 对齐（4 字节，word 下标为偶数）**，多补的填充字让 `CreateDialogIndirectParamW` 的解析器错位。后果是**静默失败**：≥2 个控件的模板一律返回 NULL 且 `GetLastError()==0`，单控件因后面没有数据可错位而侥幸成功，把问题掩盖了两轮 —— 用户侧看到的就是「点菜单毫无反应」。
 
