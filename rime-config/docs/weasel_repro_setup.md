@@ -682,6 +682,12 @@ translator:
 
 **边界**：换窗口／换程序（进程清栈、线程校验）、撤回失败、上屏后又打了字母／回车／退格／透传空格、每次未命中比对的新上屏，都会清空变量并退化成「只撤回」；四码唯一自动上屏无第二候选、纯标点、第三候选、鼠标点候选、方向键高亮后标点上屏均存空。空格连带撤回与撤换互斥（透传空格会使变量失效，热键只做撤回）。撤回中和前缀补 `VK_H` keyup，否则探针键会带 Ctrl+Alt。**Chromium contentEditable 仍是撤回功能的盲区**：合成键被过滤但 TSF commit 能成功，可能出现「没删掉却插了新词」。
 
+### 踩坑（2026-12-12 首测）：Ctrl+Alt+H 触发系统 Ctrl+Alt+Del
+
+注册 `MOD_CONTROL|MOD_ALT, 'H'` **本身**不是 SAS（只有 Ctrl+Alt+Del 是），但 `WM_HOTKEY` 触发时用户**物理仍按着 Ctrl+Alt**；`UndoLast()` 随即在同一批 `SendInput` 里注入 `VK_LEFT`×N + `VK_DELETE`×N（撤回必须用 Delete 前向删，不能用 Backspace —— 中文 IME 态会被当「整句撤销」多吃字符，也不能用 Shift 选区），键盘驱动层把它合成 **Ctrl+Alt+Del** → 弹出安全界面。中和前缀只发 Ctrl/Alt 的 keyup，改的是逻辑键盘状态、**松不开物理键**，挡不住；补更多 keyup 同样无效。原注释「热键为 Alt+`（无 Ctrl，故 SAS 不会触发），VK_DELETE 可安全使用」的前提被新热键打破，已一并修订。
+
+修复（`WeaselServerApp.cpp`）：`WM_HOTKEY` 撤换分支只置 `g_swap_pending` 并起 20ms 定时器（`kWeaselSwapDelayTimerId`），`WM_TIMER` 用 `GetAsyncKeyState(VK_CONTROL / VK_MENU)` 轮询物理按下位，**都松开后**才 `DoSwap()` 执行撤回 + 探针；3s（150 拍）仍不松手就放弃，变量与撤回栈都不动，松手后重按热键即可。延迟期间未向系统注入任何键，`GetAsyncKeyState` 反映真实物理状态（同文件 `OtherModifierDown()` 用的是同一通道，已实测可靠）。代价：热键响应延迟到松手（通常 <200ms）；极少数「松手后立刻打下一个字」会让撤回栈压入新项，仍按现有栈语义退化，不会乱删。`Alt+\`` 撤回无 Ctrl，不受影响。
+
 **编译验证（2026-12-12，agent 执行）**：按「先提交再编译」避开版本戳陷阱，编译前把旧 exe 挪入 `output/_stale/` 规避 LNK1104；`unset` 大小写重复代理变量后 `cmd //c "build.bat weasel"`，日志 `output/build_verify_20261212_step2.log` 两轮 **0 错误**（存量警告 26 / 2，本次改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.85.df03c31`。`WeaselServer.exe` 2,439,168 → **2,440,704 B / 14:47:15**，PDB 含 `ArmSwap` / `TakeSwapCommit` / `InvalidateSwapText` / `InjectSwapProbeKey` / `m_swap_probe_request`，`RimeWithWeasel.cpp` 与 `WeaselServerApp.cpp` 两平台均实际重编。编译后 `/q` 重启服务：PID 9060 / 14:50:43，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。`WeaselUndo.h` 与 `RimeWithWeasel.h` 只被 server 侧（及 `test/TestWeaselIPC`）引用，**System32/SysWOW64 的 DLL 无需覆盖**。
 
 > 编译只能证明代码进了二进制，**功能仍需人工实测**：记事本打重码四码 → 空格选一选 → `Ctrl+Alt+H` 应变二选；`,` 标点一选 → 变「二选+，」；分号二选 → 变一选；四码唯一上屏 → 只撤回；换完再按一次 → 不再换回；空格后打字母／换窗口 → 不乱删不乱插。

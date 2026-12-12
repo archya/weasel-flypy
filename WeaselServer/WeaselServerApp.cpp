@@ -12,6 +12,8 @@
 static const UINT kWeaselUndoHotkeyId = 1;
 static const UINT kWeaselStatsTimerId = 2;  // 输入统计：30s 落盘定时器
 static const UINT kWeaselSwapHotkeyId = 3;  // 撤换：Ctrl+Alt+H
+static const UINT kWeaselSwapDelayTimerId = 4;  // 撤换：等修饰键松开的轮询（20ms）
+static const int kSwapMaxPolls = 150;           // 20ms × 150 = 3s 超时放弃
 
 // —— 全局中英切换：单击 Ctrl（Raw Input）——
 // 走命名管道触发，原因是：server 的 pipe 线程持 g_api_mutex 串行处理请求，
@@ -147,6 +149,19 @@ static void InjectSwapProbeKey() {
   ::SendInput(2, inputs, sizeof(INPUT));
 }
 
+// 撤换只在消息线程访问这两个状态（WM_HOTKEY / WM_TIMER 由同一消息循环派发）。
+static bool g_swap_pending = false;
+static int g_swap_polls = 0;
+
+static void DoSwap() {
+  // 先撤回（保留待上屏变量），成功且变量有效才注入探针键。
+  // 变量为空时零额外按键、零额外 IPC，行为等同 Alt+` 普通撤回。
+  bool undone = WeaselUndo::instance().UndoLast(
+      HasVisibleCandidateWindow(), /*preserve_swap=*/true);
+  if (undone && WeaselUndo::instance().ArmSwap())
+    InjectSwapProbeKey();
+}
+
 static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
                                                 WPARAM wParam, LPARAM lParam) {
   if (msg == WM_HOTKEY) {
@@ -155,12 +170,13 @@ static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
       // 清空与撤回在同一批 SendInput 里由 UndoLast 完成，保证 Esc 先被 TSF 处理完。
       WeaselUndo::instance().UndoLast(HasVisibleCandidateWindow());
     } else if (wParam == kWeaselSwapHotkeyId) {
-      // 撤换：先撤回（保留待上屏变量），成功且变量有效才注入探针键。
-      // 变量为空时零额外按键、零额外 IPC，行为等同 Alt+` 普通撤回。
-      bool undone = WeaselUndo::instance().UndoLast(
-          HasVisibleCandidateWindow(), /*preserve_swap=*/true);
-      if (undone && WeaselUndo::instance().ArmSwap())
-        InjectSwapProbeKey();
+      // 不能立刻撤回：此刻物理 Ctrl+Alt 仍按住，撤回键注入的 VK_DELETE 会被
+      // Winlogon / 键盘驱动层当成 SAS（Ctrl+Alt+Del）弹出安全界面。
+      // UndoLast 的中和前缀只发 keyup，改的是逻辑键盘状态、松不开物理键，挡不住。
+      // 故这里只置 pending，等 Ctrl/Alt 真的松开后再由定时器执行 DoSwap()。
+      g_swap_pending = true;
+      g_swap_polls = 0;
+      ::SetTimer(hwnd, kWeaselSwapDelayTimerId, 20, NULL);
     }
     return 0;
   }
@@ -173,6 +189,25 @@ static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
   if (msg == WM_TIMER) {
     if (wParam == kWeaselStatsTimerId) {
       WeaselStats::instance().Flush();  // 输入统计：每 30s 落盘（dirty 才写）
+      return 0;
+    }
+    if (wParam == kWeaselSwapDelayTimerId) {
+      // 20ms 一拍，直到 Ctrl/Alt 的物理按下位清零；3s 仍不松手就放弃本次撤换
+      // （变量与撤回栈都不动，用户松手后重新按热键即可）。
+      if (!g_swap_pending || ++g_swap_polls > kSwapMaxPolls) {
+        ::KillTimer(hwnd, kWeaselSwapDelayTimerId);
+        g_swap_pending = false;
+        return 0;
+      }
+      // 延迟期间没有向系统注入过任何键，GetAsyncKeyState 反映真实物理状态；
+      // 同文件 OtherModifierDown() 用的是同一通道，已实测可靠。
+      if ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) ||
+          (::GetAsyncKeyState(VK_MENU) & 0x8000))
+        return 0;
+      ::KillTimer(hwnd, kWeaselSwapDelayTimerId);
+      g_swap_pending = false;
+      DoSwap();
+      return 0;
     }
     return 0;
   }
@@ -508,7 +543,8 @@ int WeaselServerApp::Run() {
   if (hotkey_wnd) {
     ::RegisterHotKey(hotkey_wnd, kWeaselUndoHotkeyId,
                      MOD_ALT, VK_OEM_3);
-    // Ctrl+Alt+H 非 SAS（只有 Ctrl+Alt+Del 是），可安全全局注册。
+    // 注册本身不是 SAS（只有 Ctrl+Alt+Del 是），但撤回键注入 VK_DELETE 时
+    // 若物理 Ctrl+Alt 仍按住会被合成 SAS；故 WM_HOTKEY 分支延迟到松手再执行。
     ::RegisterHotKey(hotkey_wnd, kWeaselSwapHotkeyId,
                      MOD_CONTROL | MOD_ALT, 'H');
     ::SetTimer(hotkey_wnd, kWeaselStatsTimerId, 30000, NULL);  // 输入统计：30s 落盘

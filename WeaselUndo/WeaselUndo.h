@@ -224,7 +224,9 @@ public:
         // 撤回删除：先 ← 左移 N 次把光标移到已上屏文本开头，再 VK_DELETE 前向删 N 次。
         // 不用 Shift 选区（合成 Shift 在部分程序不生效，变成“只移动不选择”，退格误删前字）；
         // 不用 VK_BACK（后向）：Backspace 在中文 IME 态会被当“整句撤销”多吃字符。
-        // 热键为 Alt+`（无 Ctrl，故 Ctrl+Alt+Del 的 SAS 不会触发），VK_DELETE 可安全使用。
+        // VK_DELETE 只有在「物理 Ctrl+Alt 没按住」时才安全：Alt+` 是无 Ctrl 热键，
+        // SAS 不成立；Ctrl+Alt+H 撤换则由 WeaselServerApp 延迟到修饰键松开后才
+        // 调本函数，否则注入 Delete 会被 Winlogon/键盘驱动层合成 Ctrl+Alt+Del。
         // inputs 里已有"中和修饰键 (+ 清候选框的 Esc)"前缀，这里只追加撤回键。
         // 全部放在同一次 SendInput 里，保证前台线程按序处理。
         inputs.reserve(inputs.size() + static_cast<size_t>(n) * 4);
@@ -240,7 +242,7 @@ public:
             leftUp.ki.dwFlags = KEYEVENTF_KEYUP;
             inputs.push_back(leftUp);
         }
-        // 前向删除 N 次：已上屏文本此刻在光标右侧，Delete 删之（不触发 SAS、不被 IME 整句撤销）
+        // 前向删除 N 次：已上屏文本此刻在光标右侧，Delete 删之（修饰键已松开，不触发 SAS；不被 IME 整句撤销）
         for (int i = 0; i < n; ++i) {
             INPUT delDown = {0};
             delDown.type = INPUT_KEYBOARD;
