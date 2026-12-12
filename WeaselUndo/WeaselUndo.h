@@ -21,6 +21,8 @@
 // 「撤换」= 撤回 + 上屏另一候选：每次上屏算出 m_swapText（一选->二选、二选->一选、
 // 标点一选->二选+同符号；其余情况为空），热键先撤回再把它以 commit= 交给 TSF 上屏。
 // 变量消费后即清，替换上屏不入撤回栈（不做「一次上屏重复多次按」）。
+// m_swapAvailable 是「最近一次上屏尚未被撤换/撤回处理」的一次性闸门：一次上屏只给
+// 撤换热键一次机会，用掉后热键完全不动作。否则栈里更早的上屏项会被连续热键逐个撤回。
 //
 // 删除方式：键盘注入（← 左移 N 次定位光标 + VK_DELETE 前向删 N 次）。
 //   适用：记事本 / LibreOffice Writer / 多数标准 EDIT 类编辑控件（已实测）。
@@ -60,6 +62,7 @@ public:
             m_items.clear();
             m_pendingSpace = false;
             m_textAfterCommit = false;
+            m_swapAvailable = false;    // 换了程序，旧上屏不给撤换机会
             ClearSwapLocked();  // 换了程序，旧候选不该再被撤换上来
         }
         int cp = 0;
@@ -77,6 +80,7 @@ public:
         // 新的上屏之后，光标重新紧邻上屏文本；之前的空格不再「刚刚输入」。
         m_pendingSpace = false;
         m_textAfterCommit = false;
+        m_swapAvailable = true;  // 新上屏给撤换热键一次（且仅一次）机会
     }
 
     // Rime 未处理的空格（TSF 放行、应用直接插入）：记为「刚输入空格」。
@@ -156,7 +160,11 @@ public:
         bool ok = false;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
-            if (!preserve_swap) ClearSwapLocked();
+            if (!preserve_swap) {
+                // Alt+` 已把最近一次上屏撤回，撤换热键不该再拿它（或更早的项）动手。
+                ClearSwapLocked();
+                m_swapAvailable = false;
+            }
             // 只有「同一前台线程」+「上屏后没插过别的透传字符」才合并空格。
             // 这两个条件任一不满足都退化成改动前的单次撤回，不会更糟。
             const bool merge_space = m_pendingSpace &&
@@ -190,6 +198,7 @@ public:
             {
                 std::lock_guard<std::mutex> lk(m_mtx);
                 ClearSwapLocked();
+                m_swapAvailable = false;
             }
             if (clear_candidates_first) send_prefix();
             return false;
@@ -198,6 +207,7 @@ public:
             {
                 std::lock_guard<std::mutex> lk(m_mtx);
                 ClearSwapLocked();
+                m_swapAvailable = false;
             }
             if (clear_candidates_first) send_prefix();
             return true;
@@ -297,6 +307,20 @@ public:
         ClearSwapLocked();
     }
 
+    // 撤换热键入口：一次性消费「最近一次上屏」的撤换机会。
+    // 用掉后（或本就没有机会）一律返回 false，调用方应完全不动作：
+    // 不能再退回 UndoLast() 普通撤回，否则撤回栈里更早的上屏项会被连续热键逐个删掉
+    // （表现为「换完再按会撤回」「7 次上屏连按 = 1 次撤换 + 6 次撤回」）。
+    // 上屏后又插入过其它透传字符时也拒绝：光标已不紧邻上屏文本，撤回会删错位置。
+    // 新的一次上屏由 Record() 重新置位；Alt+` 普通撤回则把机会作废。
+    bool ConsumeSwapChance() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        const bool ok = m_swapAvailable && !m_textAfterCommit;
+        m_swapAvailable = false;
+        if (!ok) ClearSwapLocked();
+        return ok;
+    }
+
     // 热键线程：撤回成功后「武装」待上屏文本，返回是否值得注入探针键。
     // 变量为空或换了窗口则清空并返回 false（零额外按键，等同普通撤回）。
     bool ArmSwap() {
@@ -351,6 +375,7 @@ private:
         if (!m_items.empty() && m_items.back().processId != pid) {
             m_items.clear();
             m_textAfterCommit = false;
+            m_swapAvailable = false;
             ClearSwapLocked();
         }
         // 上屏之后插入过其它字符（如西文态下打了几个字母）：空格已不紧邻上屏文本。
@@ -370,4 +395,5 @@ private:
     std::wstring m_swapText;            // 撤换：下一次热键应上屏的文本（空 = 不上屏）
     DWORD m_swapThread = 0;             // 该文本采集时的前台线程
     bool m_swapPending = false;         // 已撤回、等探针键取走文本
+    bool m_swapAvailable = false;       // 最近一次上屏尚未被撤换/撤回处理（一次性闸门）
 };

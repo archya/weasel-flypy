@@ -154,8 +154,13 @@ static bool g_swap_pending = false;
 static int g_swap_polls = 0;
 
 static void DoSwap() {
+  // 一次上屏只给撤换一次机会：闸门用掉后完全不动作，绝不能再退化成普通撤回，
+  // 否则撤回栈里更早的上屏项会被连续热键逐个删掉（换完再按 = 又撤回一个词）。
+  // 上屏后插入过其它透传字符时同样拒绝，光标已不紧邻上屏文本，撤回会删错位置。
+  if (!WeaselUndo::instance().ConsumeSwapChance())
+    return;
   // 先撤回（保留待上屏变量），成功且变量有效才注入探针键。
-  // 变量为空时零额外按键、零额外 IPC，行为等同 Alt+` 普通撤回。
+  // 变量为空时零额外按键、零额外 IPC（本次上屏没有可换的候选）。
   bool undone = WeaselUndo::instance().UndoLast(
       HasVisibleCandidateWindow(), /*preserve_swap=*/true);
   if (undone && WeaselUndo::instance().ArmSwap())

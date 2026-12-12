@@ -669,7 +669,9 @@ translator:
 | 3. 标点一选上屏（`AutoCommitPunct` 提交「一选+标点」） | 二选 + 同标点 |
 | 4. 分号二选上屏 | 一选 |
 
-变量为空时**只撤回、不注入探针键**；消费后立即清空，替换上屏不入撤回栈，因此换完再按一次不会换回来（明确不做连按）。`Ctrl+/`（绑定 `send: 1`）因同属可打印非字母键，顺带按模式 2 支持。
+变量为空时**只撤回、不注入探针键**；消费后立即清空，替换上屏不入撤回栈（明确不做连按）。`Ctrl+/`（绑定 `send: 1`）因同属可打印非字母键，顺带按模式 2 支持。
+
+**一次上屏只给撤换一次机会**：`WeaselUndo::m_swapAvailable` 是「最近一次上屏尚未被撤换/撤回处理」的一次性闸门，`Record()` 置位、`ConsumeSwapChance()`（撤换热键入口）原子取用并清零；用掉后热键**完全不动作**，不撤回、不注入探针、不清候选框。`Alt+\`` 普通撤回也会把机会作废；下一次上屏才重新置位。这样连续按热键不会把撤回栈里更早的上屏项逐个删掉。
 
 **原理（两个提交，分两步编译）**
 
@@ -680,7 +682,7 @@ translator:
 
 **关键陷阱：变量失效不能挂在 `NotePassThroughOther()` 上**。撤回热键注入的 `←`/`Delete`、以及 `VK_SELECT` 探针键都会走那条透传分支，但它们不改变文本内容；若在那里清变量，撤换永远不生效。因此失效判定收窄为 `ProcessKeyEvent` 里「透传了可打印 ASCII（含空格）或退格」，与统计分支同口径。另外只有 `m_swap_probe_request` 为真（探针键 keydown）的 `_Respond` 才允许 `TakeSwapCommit()`，否则撤回键自己的 `_Respond` 会抢先把新词上屏到光标原位、随后被撤回删掉。取完即清，防 `OnTestKeyDown`/`OnKeyDown` 对同一次物理键双发。
 
-**边界**：换窗口／换程序（进程清栈、线程校验）、撤回失败、上屏后又打了字母／回车／退格／透传空格、每次未命中比对的新上屏，都会清空变量并退化成「只撤回」；四码唯一自动上屏无第二候选、纯标点、第三候选、鼠标点候选、方向键高亮后标点上屏均存空。空格连带撤回与撤换互斥（透传空格会使变量失效，热键只做撤回）。撤回中和前缀补 `VK_H` keyup，否则探针键会带 Ctrl+Alt。**Chromium contentEditable 仍是撤回功能的盲区**：合成键被过滤但 TSF commit 能成功，可能出现「没删掉却插了新词」。
+**边界**：换窗口／换程序（进程清栈、线程校验）、撤回失败、每次未命中比对的新上屏，都会清空变量并退化成「只撤回」；上屏后又打了字母／回车／退格／透传空格，或撤换机会已用过，则热键**完全不动作**（光标已不紧邻上屏文本，普通撤回会删错位置）；四码唯一自动上屏无第二候选、纯标点、第三候选、鼠标点候选、方向键高亮后标点上屏均存空。空格连带撤回与撤换互斥（透传空格会使变量失效，热键只做撤回）。撤回中和前缀补 `VK_H` keyup，否则探针键会带 Ctrl+Alt。**Chromium contentEditable 仍是撤回功能的盲区**：合成键被过滤但 TSF commit 能成功，可能出现「没删掉却插了新词」。
 
 ### 踩坑（2026-12-12 首测）：Ctrl+Alt+H 触发系统 Ctrl+Alt+Del
 
@@ -694,13 +696,19 @@ SAS 修好后复测，四种上屏模式按热键**一律只有撤回、没有�
 
 定位手法（零插桩）：用 `C:\tmp\probe_swap_chain.py` 之类的离线探针 `ctypes.CDLL("output/rime.dll")`，复刻 `ProcessKeyEvent` 的采集闸门与 `_UpdateSwapText` 比对，先证实四种模式的变量都算对（`anui` + 空格→`暗示`、+ `,`→`暗示，`、+ `;`→`按时`，字母键→空），且 `process_key(0xFF60)` 返回 `handled=False`；则故障必在「变量→探针键」之间，逐段核对热键侧状态即可。修复只改 `SetSwapText()`：用返回值赋 `m_swapThread`，pid 另用临时变量丢弃。
 
+### 踩坑（2026-12-12 三测）：换完再按会继续撤回更早的上屏
+
+修好 pid/tid 后撤换生效，但连按热键出现「1 次撤换 + 6 次撤回 + 再按没反应」（输入 7 次上屏时）。根因不是探针链路：`TakeSwapCommit()` 只清了变量与 `m_swapPending`，**撤回栈里更早的 6 项仍在**；`DoSwap()` 第二次仍调 `UndoLast(preserve_swap=true)` 弹掉栈顶，`ArmSwap()` 因变量空返回 false → 退化成普通撤回，如此直到栈空。即「变量为空时只撤回」这条规则被**重复**施加到了同一次上屏上。
+
+修复：`m_swapAvailable` 一次性闸门 + `ConsumeSwapChance()` 置于 `DoSwap()` 最前，闸门为 false 时**直接 return**（绝不退回 `UndoLast()`）；同时要求 `!m_textAfterCommit`，避免上屏后又插了字符时删错位置。`Record()` 每次真实上屏置位，进程变化清栈、`Alt+\`` 普通撤回、`UndoLast` 失败路径与探针键替换（`_Respond` 不调 `Record`）都不会重新开放机会。改后 7 次上屏连按 = 1 次撤换，之后 6 次无反应；再打一个新词，热键恢复可用一次。
+
 **编译验证（2026-12-12，agent 执行）**：按「先提交再编译」避开版本戳陷阱，编译前把旧 exe 挪入 `output/_stale/` 规避 LNK1104；`unset` 大小写重复代理变量后 `cmd //c "build.bat weasel"`，日志 `output/build_verify_20261212_step2.log` 两轮 **0 错误**（存量警告 26 / 2，本次改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.85.df03c31`。`WeaselServer.exe` 2,439,168 → **2,440,704 B / 14:47:15**，PDB 含 `ArmSwap` / `TakeSwapCommit` / `InvalidateSwapText` / `InjectSwapProbeKey` / `m_swap_probe_request`，`RimeWithWeasel.cpp` 与 `WeaselServerApp.cpp` 两平台均实际重编。编译后 `/q` 重启服务：PID 9060 / 14:50:43，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。`WeaselUndo.h` 与 `RimeWithWeasel.h` 只被 server 侧（及 `test/TestWeaselIPC`）引用，**System32/SysWOW64 的 DLL 无需覆盖**。
 
 **SAS 修复后的重编（提交 `085db0e`）**：同样先提交再编译、编译前 `/q` 并挪走旧 exe；日志 `output/build_verify_20261212_sasfix.log` 两轮 **0 错误**（存量警告 26 / 2，改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.87.085db0e`。exe 2,440,704 → **2,441,216 B / 16:11:14**，PDB 含 `DoSwap` / `g_swap_pending` / `kSwapMaxPolls`，`WeaselServerApp.cpp` 两平台均实际重编；`/q` 后重启服务 PID 7320 / 16:13:40，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。DLL 仍无需覆盖。
 
 **pid/tid 修复后的重编（提交 `6078050`）**：日志 `output/build_verify_20261212_swapfix.log` 两轮 **0 错误**（存量警告 26 / 2，改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.89.6078050`。exe 仍为 **2,441,216 B**（改为等价赋值，代码体积不变）但时间戳 **16:56:03**、内嵌版本已换；PDB 含 `ArmSwap` / `TakeSwapCommit` / `SetSwapText` / `DoSwap` / `InjectSwapProbeKey`，`RimeWithWeasel.cpp` 两平台实际重编。TSF 自动拉起服务 PID 8940 / 16:56:08，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。DLL 仍无需覆盖。
 
-> 编译只能证明代码进了二进制，**功能仍需人工实测**：记事本打重码四码 → 空格选一选 → `Ctrl+Alt+H` 应变二选；`,` 标点一选 → 变「二选+，」；分号二选 → 变一选；四码唯一上屏 → 只撤回；换完再按一次 → 不再换回；空格后打字母／换窗口 → 不乱删不乱插。
+> 编译只能证明代码进了二进制，**功能仍需人工实测**：记事本打重码四码 → 空格选一选 → `Ctrl+Alt+H` 应变二选；`,` 标点一选 → 变「二选+，」；分号二选 → 变一选；四码唯一上屏 → 只撤回；**换完再按、连按 7 次 → 只有第一次动作，之后无反应**；再打一个新词 → 热键恢复一次；空格后打字母／换窗口 → 不乱删不乱插。
 
 **回滚**：`git revert df03c31` 后再 `git revert 3b8a6c9`，重新 `build.bat weasel`、重启服务即可；配置零改动，快照与 `build/` 副本无需刷新。
 
