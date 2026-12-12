@@ -708,6 +708,8 @@ SAS 修好后复测，四种上屏模式按热键**一律只有撤回、没有�
 
 **pid/tid 修复后的重编（提交 `6078050`）**：日志 `output/build_verify_20261212_swapfix.log` 两轮 **0 错误**（存量警告 26 / 2，改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.89.6078050`。exe 仍为 **2,441,216 B**（改为等价赋值，代码体积不变）但时间戳 **16:56:03**、内嵌版本已换；PDB 含 `ArmSwap` / `TakeSwapCommit` / `SetSwapText` / `DoSwap` / `InjectSwapProbeKey`，`RimeWithWeasel.cpp` 两平台实际重编。TSF 自动拉起服务 PID 8940 / 16:56:08，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。DLL 仍无需覆盖。
 
+**一次性闸门修复后的重编（提交 `8395c4b`）**：日志 `output/build_verify_20261212_oneshot.log` 两轮 **0 错误**（存量警告 26 / 2，本次改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.91.8395c4b`。exe 仍为 **2,441,216 B**（只加一个 bool 与内联判断），时间戳 **21:48:34**、内嵌版本已换；PDB 含 `ConsumeSwapChance` / `m_swapAvailable` / `ArmSwap` / `TakeSwapCommit` / `DoSwap`，`WeaselServerApp.cpp` 与 `RimeWithWeasel.cpp` 两平台均实际重编。TSF 自动拉起服务 PID 7828 / 21:51:52，晚于 exe 生成时间。DLL 仍无需覆盖。
+
 > 编译只能证明代码进了二进制，**功能仍需人工实测**：记事本打重码四码 → 空格选一选 → `Ctrl+Alt+H` 应变二选；`,` 标点一选 → 变「二选+，」；分号二选 → 变一选；四码唯一上屏 → 只撤回；**换完再按、连按 7 次 → 只有第一次动作，之后无反应**；再打一个新词 → 热键恢复一次；空格后打字母／换窗口 → 不乱删不乱插。
 
 **回滚**：`git revert df03c31` 后再 `git revert 3b8a6c9`，重新 `build.bat weasel`、重启服务即可；配置零改动，快照与 `build/` 副本无需刷新。
