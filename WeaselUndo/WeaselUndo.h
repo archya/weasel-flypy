@@ -278,7 +278,14 @@ public:
         m_swapThread = 0;
         if (!text.empty()) {
             HWND fg = ::GetForegroundWindow();
-            if (fg) ::GetWindowThreadProcessId(fg, &m_swapThread);
+            if (fg) {
+                DWORD pid = 0;
+                // GetWindowThreadProcessId 的【返回值】才是线程 ID；
+                // 第二参数输出的是进程 ID。ArmSwap() 用线程 ID 校验窗口，
+                // 若把 pid 存进来，两者数值几乎必然不等 -> ArmSwap 恒失败，
+                // 撤换退化成「只撤回、不上屏」。
+                m_swapThread = ::GetWindowThreadProcessId(fg, &pid);
+            }
         }
     }
 

@@ -688,6 +688,12 @@ translator:
 
 修复（`WeaselServerApp.cpp`）：`WM_HOTKEY` 撤换分支只置 `g_swap_pending` 并起 20ms 定时器（`kWeaselSwapDelayTimerId`），`WM_TIMER` 用 `GetAsyncKeyState(VK_CONTROL / VK_MENU)` 轮询物理按下位，**都松开后**才 `DoSwap()` 执行撤回 + 探针；3s（150 拍）仍不松手就放弃，变量与撤回栈都不动，松手后重按热键即可。延迟期间未向系统注入任何键，`GetAsyncKeyState` 反映真实物理状态（同文件 `OtherModifierDown()` 用的是同一通道，已实测可靠）。代价：热键响应延迟到松手（通常 <200ms）；极少数「松手后立刻打下一个字」会让撤回栈压入新项，仍按现有栈语义退化，不会乱删。`Alt+\`` 撤回无 Ctrl，不受影响。
 
+### 踩坑（2026-12-12 复测）：只撤回、不上屏，源于 pid/tid 错配
+
+SAS 修好后复测，四种上屏模式按热键**一律只有撤回、没有新内容上屏**。根因不在探针键或时序，而在 `WeaselUndo::SetSwapText()` 把窗口标识存错了：`::GetWindowThreadProcessId(fg, &m_swapThread)` 的**返回值才是线程 ID**，第二个参数输出的是**进程 ID**；而 `ArmSwap()` 用 `::GetWindowThreadProcessId(fg, nullptr)` 取**线程 ID** 与 `m_swapThread` 比较，不等就 `ClearSwapLocked()` 并返回 false。pid 与 tid 数值几乎必然不等 → `ArmSwap()` 恒失败 → 不注入 `VK_SELECT` → 只剩撤回。该写法类型完全合法（都是 `DWORD*`），编译器不会给任何提示，故能潜伏到人工实测。
+
+定位手法（零插桩）：用 `C:\tmp\probe_swap_chain.py` 之类的离线探针 `ctypes.CDLL("output/rime.dll")`，复刻 `ProcessKeyEvent` 的采集闸门与 `_UpdateSwapText` 比对，先证实四种模式的变量都算对（`anui` + 空格→`暗示`、+ `,`→`暗示，`、+ `;`→`按时`，字母键→空），且 `process_key(0xFF60)` 返回 `handled=False`；则故障必在「变量→探针键」之间，逐段核对热键侧状态即可。修复只改 `SetSwapText()`：用返回值赋 `m_swapThread`，pid 另用临时变量丢弃。
+
 **编译验证（2026-12-12，agent 执行）**：按「先提交再编译」避开版本戳陷阱，编译前把旧 exe 挪入 `output/_stale/` 规避 LNK1104；`unset` 大小写重复代理变量后 `cmd //c "build.bat weasel"`，日志 `output/build_verify_20261212_step2.log` 两轮 **0 错误**（存量警告 26 / 2，本次改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.85.df03c31`。`WeaselServer.exe` 2,439,168 → **2,440,704 B / 14:47:15**，PDB 含 `ArmSwap` / `TakeSwapCommit` / `InvalidateSwapText` / `InjectSwapProbeKey` / `m_swap_probe_request`，`RimeWithWeasel.cpp` 与 `WeaselServerApp.cpp` 两平台均实际重编。编译后 `/q` 重启服务：PID 9060 / 14:50:43，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。`WeaselUndo.h` 与 `RimeWithWeasel.h` 只被 server 侧（及 `test/TestWeaselIPC`）引用，**System32/SysWOW64 的 DLL 无需覆盖**。
 
 **SAS 修复后的重编（提交 `085db0e`）**：同样先提交再编译、编译前 `/q` 并挪走旧 exe；日志 `output/build_verify_20261212_sasfix.log` 两轮 **0 错误**（存量警告 26 / 2，改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.87.085db0e`。exe 2,440,704 → **2,441,216 B / 16:11:14**，PDB 含 `DoSwap` / `g_swap_pending` / `kSwapMaxPolls`，`WeaselServerApp.cpp` 两平台均实际重编；`/q` 后重启服务 PID 7320 / 16:13:40，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。DLL 仍无需覆盖。
