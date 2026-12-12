@@ -11,6 +11,7 @@
 
 static const UINT kWeaselUndoHotkeyId = 1;
 static const UINT kWeaselStatsTimerId = 2;  // 输入统计：30s 落盘定时器
+static const UINT kWeaselSwapHotkeyId = 3;  // 撤换：Ctrl+Alt+H
 
 // —— 全局中英切换：单击 Ctrl（Raw Input）——
 // 走命名管道触发，原因是：server 的 pipe 线程持 g_api_mutex 串行处理请求，
@@ -131,6 +132,21 @@ static bool HasVisibleCandidateWindow() {
   return probe.found;
 }
 
+// —— 撤换功能：撤回键之后补一次 VK_SELECT 探针 ——
+// 与 CandidateList.cpp 候选点击用的完全同一机制：TSF 收到该键后同步问 server，
+// server 的 _Respond 才有机会把待上屏变量以 commit= 回写、由 DoEditSession 插入应用。
+// 必须排在撤回键之后、且单独一次 SendInput：前台线程消息队列 FIFO，每个键的
+// _ProcessKeyEvent 都同步等 server 响应，故探针的 _Respond 必在撤回全部完成之后。
+static void InjectSwapProbeKey() {
+  INPUT inputs[2] = {0};
+  inputs[0].type = INPUT_KEYBOARD;
+  inputs[0].ki.wVk = VK_SELECT;
+  inputs[1].type = INPUT_KEYBOARD;
+  inputs[1].ki.wVk = VK_SELECT;
+  inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  ::SendInput(2, inputs, sizeof(INPUT));
+}
+
 static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
                                                 WPARAM wParam, LPARAM lParam) {
   if (msg == WM_HOTKEY) {
@@ -138,6 +154,13 @@ static LRESULT CALLBACK WeaselUndoHotkeyWndProc(HWND hwnd, UINT msg,
       // 有候选框 -> 先清候选框再撤回；没有 -> 直接撤回（不向应用注入无谓的 Esc）。
       // 清空与撤回在同一批 SendInput 里由 UndoLast 完成，保证 Esc 先被 TSF 处理完。
       WeaselUndo::instance().UndoLast(HasVisibleCandidateWindow());
+    } else if (wParam == kWeaselSwapHotkeyId) {
+      // 撤换：先撤回（保留待上屏变量），成功且变量有效才注入探针键。
+      // 变量为空时零额外按键、零额外 IPC，行为等同 Alt+` 普通撤回。
+      bool undone = WeaselUndo::instance().UndoLast(
+          HasVisibleCandidateWindow(), /*preserve_swap=*/true);
+      if (undone && WeaselUndo::instance().ArmSwap())
+        InjectSwapProbeKey();
     }
     return 0;
   }
@@ -470,7 +493,7 @@ int WeaselServerApp::Run() {
   m_server.SetTrayRefreshCallback([this]() { tray_icon.ApplyRefresh(); });
   tray_icon.RequestRefresh();
 
-  // —— 撤回热键 Alt+`；全局中英切换用 Raw Input 监听"单击 Ctrl" ——
+  // —— 撤回热键 Alt+` / 撤换热键 Ctrl+Alt+H；全局中英切换用 Raw Input 监听"单击 Ctrl" ——
   // 建隐藏 message-only 窗口，由下方 m_server.Run() 的 WTL 消息循环泵送
   // WM_HOTKEY / WM_INPUT。Alt 非 SAS 组合，安全可用；message-only 窗口同样可以
   // 作为 Raw Input 的 hwndTarget（已实测收到 WM_INPUT）。
@@ -485,6 +508,9 @@ int WeaselServerApp::Run() {
   if (hotkey_wnd) {
     ::RegisterHotKey(hotkey_wnd, kWeaselUndoHotkeyId,
                      MOD_ALT, VK_OEM_3);
+    // Ctrl+Alt+H 非 SAS（只有 Ctrl+Alt+Del 是），可安全全局注册。
+    ::RegisterHotKey(hotkey_wnd, kWeaselSwapHotkeyId,
+                     MOD_CONTROL | MOD_ALT, 'H');
     ::SetTimer(hotkey_wnd, kWeaselStatsTimerId, 30000, NULL);  // 输入统计：30s 落盘
     // 全局中英切换：单击 Ctrl。这里刻意不用 RegisterHotKey —— 它表达不了"单独点一下
     // 修饰键"，而且会独占组合键、屏蔽其它程序对该组合的使用（原先占用 Ctrl+Alt+/ 就
@@ -503,6 +529,7 @@ int WeaselServerApp::Run() {
   // 清理热键、Raw Input 注册与隐藏窗口
   if (hotkey_wnd) {
     ::UnregisterHotKey(hotkey_wnd, kWeaselUndoHotkeyId);
+    ::UnregisterHotKey(hotkey_wnd, kWeaselSwapHotkeyId);
     // 注销 Raw Input（RIDEV_REMOVE 要求 hwndTarget 为 NULL）
     RAWINPUTDEVICE rid_remove = {0x01, 0x06, RIDEV_REMOVE, NULL};
     ::RegisterRawInputDevices(&rid_remove, 1, sizeof(rid_remove));

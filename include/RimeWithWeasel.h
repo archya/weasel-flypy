@@ -130,4 +130,7 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   // 串行化，故无需加锁。
   std::wstring m_swap_snapshot[2];
   bool m_swap_snapshot_valid;
+  // 撤换功能：本次请求是否为 VK_SELECT 探针键的 keydown。只有它对应的
+  // _Respond 允许取用待上屏文本，避免撤回键的 _Respond 抢先上屏到错误位置。
+  bool m_swap_probe_request;
 };

@@ -18,6 +18,10 @@
 // 栈与空格状态被「pipe 线程（Record/Note*）」和「消息线程（UndoLast）」同时访问，
 // 故统一用 m_mtx 保护；SendInput 在锁外执行。
 //
+// 「撤换」= 撤回 + 上屏另一候选：每次上屏算出 m_swapText（一选->二选、二选->一选、
+// 标点一选->二选+同符号；其余情况为空），热键先撤回再把它以 commit= 交给 TSF 上屏。
+// 变量消费后即清，替换上屏不入撤回栈（不做「一次上屏重复多次按」）。
+//
 // 删除方式：键盘注入（← 左移 N 次定位光标 + VK_DELETE 前向删 N 次）。
 //   适用：记事本 / LibreOffice Writer / 多数标准 EDIT 类编辑控件（已实测）。
 //   不适用：Chromium 的 contentEditable（如 WorkBuddy 聊天框）——它过滤 SendInput 合成键，
@@ -56,6 +60,7 @@ public:
             m_items.clear();
             m_pendingSpace = false;
             m_textAfterCommit = false;
+            ClearSwapLocked();  // 换了程序，旧候选不该再被撤换上来
         }
         int cp = 0;
         for (size_t i = 0; i < text.size();) {
@@ -97,6 +102,8 @@ public:
     // 第二步（撤回热键调用）：弹栈顶，校验前台窗口后模拟退格删除。
     // 若「刚输入空格」成立且窗口一致，删除长度 = 最近一次上屏字符数 + 1（那个空格）。
     // 栈为空时最多只删掉这一个空格；窗口不一致则一律不合并，退回原来的单次撤回。
+    // preserve_swap：撤换热键置 true，撤回成功后保留待上屏变量供随后 ArmSwap 使用；
+    //   普通 Alt+` 撤回用默认 false，撤完即清，避免旧变量被下一次热键误上屏。
     // clear_candidates_first：调用方检测到候选框开着时置 true，在撤回键之前插入一次 Esc。
     //   Esc 由 TSF 走正常按键链路（librime editor 绑定 XK_Escape -> CancelComposition
     //   -> ctx->Clear()），引擎清组字的同时客户端的 composition / 候选窗一并消失。
@@ -105,11 +112,12 @@ public:
     //   Esc 必须和撤回键放在同一次 SendInput 里：Esc 的 keydown 由前台线程同步处理完
     //   之后才会取走方向键/删除键，撤回才不会落在组字态上（组字态下 ← 是移动组字
     //   光标、Delete 会被 IME 吃掉，正是本次要修的乱删现象）。
-    bool UndoLast(bool clear_candidates_first = false) {
-        // 先中和触发热键的修饰键（Alt/` 物理仍按住）：否则目标程序会收到
+    bool UndoLast(bool clear_candidates_first = false,
+                  bool preserve_swap = false) {
+        // 先中和触发热键的修饰键（Alt/` 或 Ctrl+Alt+H 物理仍按住）：否则目标程序会收到
         // "Alt+Left（浏览器后退等）/ Alt+Delete / Alt+Esc（切换窗口）"，
-        // 移动、删除与清候选全部失效。仅发 keyup（不补 keydown），用户松手时
-        // 系统会补真实 keyup，状态自洽。
+        // 移动、删除与清候选全部失效，随后注入的 VK_SELECT 探针也会带上 Ctrl+Alt。
+        // 仅发 keyup（不补 keydown），用户松手时系统会补真实 keyup，状态自洽。
         std::vector<INPUT> inputs;
         inputs.reserve(16);
         {
@@ -121,6 +129,7 @@ public:
             u.ki.wVk = VK_LMENU;    inputs.push_back(u);
             u.ki.wVk = VK_RMENU;    inputs.push_back(u);
             u.ki.wVk = VK_OEM_3;    inputs.push_back(u);
+            u.ki.wVk = 'H';         inputs.push_back(u);
         }
         if (clear_candidates_first) {
             INPUT esc = {0};
@@ -147,6 +156,7 @@ public:
         bool ok = false;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
+            if (!preserve_swap) ClearSwapLocked();
             // 只有「同一前台线程」+「上屏后没插过别的透传字符」才合并空格。
             // 这两个条件任一不满足都退化成改动前的单次撤回，不会更糟。
             const bool merge_space = m_pendingSpace &&
@@ -176,10 +186,19 @@ public:
             }
         }
         if (!ok) {
+            // 撤回没成功（栈空 / 跨窗口）：待上屏文本作废，热键退化成什么都不上屏。
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                ClearSwapLocked();
+            }
             if (clear_candidates_first) send_prefix();
             return false;
         }
         if (n <= 0) {
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                ClearSwapLocked();
+            }
             if (clear_candidates_first) send_prefix();
             return true;
         }
@@ -244,14 +263,15 @@ public:
         return m_items.size();
     }
 
-    // —— 撤换功能第一步：只写不读，不改变任何现有行为 ——
+    // —— 撤换功能：待上屏变量 ——
     // 每次上屏由 RimeWithWeaselHandler::_UpdateSwapText 重算：
     //   一选上屏 -> 二选；二选上屏 -> 一选；标点一选 -> 二选+相应符号；
     //   自动一选 / 纯标点 / 其它候选 / 鼠标点候选 -> 空串。
-    // 空串时第二步的热键只撤回、不上屏。变量由 pipe 线程写、消息线程读，
-    // 复用 m_mtx；顺带记住采集时的前台线程供热键校验窗口。
+    // 空串时热键只撤回、不上屏。变量由 pipe 线程写、消息线程读，复用 m_mtx；
+    // 顺带记住采集时的前台线程供热键校验窗口。新上屏会作废旧 pending。
     void SetSwapText(const std::wstring& text) {
         std::lock_guard<std::mutex> lk(m_mtx);
+        ClearSwapLocked();
         m_swapText = text;
         m_swapThread = 0;
         if (!text.empty()) {
@@ -260,7 +280,51 @@ public:
         }
     }
 
+    // 上屏之后确实插入/删除过文本：变量失效。
+    // 注意不能挂在 NotePassThroughOther() 上——撤回热键注入的 ←/Delete 与
+    // VK_SELECT 探针键也走那里，会误把待上屏文本抹掉。
+    void InvalidateSwapText() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        ClearSwapLocked();
+    }
+
+    // 热键线程：撤回成功后「武装」待上屏文本，返回是否值得注入探针键。
+    // 变量为空或换了窗口则清空并返回 false（零额外按键，等同普通撤回）。
+    bool ArmSwap() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_swapPending = false;
+        if (m_swapText.empty()) return false;
+        DWORD cur = 0;
+        HWND fg = ::GetForegroundWindow();
+        if (fg) cur = ::GetWindowThreadProcessId(fg, nullptr);
+        if (m_swapThread != 0 && m_swapThread != cur) {
+            ClearSwapLocked();
+            return false;
+        }
+        m_swapPending = true;
+        return true;
+    }
+
+    // pipe 线程：只有 VK_SELECT 探针键对应的 _Respond 调用。取完即清，
+    // 使 OnTestKeyDown / OnKeyDown 可能对同一次物理键的双发保持幂等。
+    std::wstring TakeSwapCommit() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (!m_swapPending) return std::wstring();
+        m_swapPending = false;
+        std::wstring text;
+        text.swap(m_swapText);
+        m_swapThread = 0;
+        return text;
+    }
+
 private:
+    // 调用方须已持有 m_mtx。
+    void ClearSwapLocked() {
+        m_swapText.clear();
+        m_swapThread = 0;
+        m_swapPending = false;
+    }
+
     WeaselUndo() = default;
     WeaselUndo(const WeaselUndo&) = delete;
     WeaselUndo& operator=(const WeaselUndo&) = delete;
@@ -278,6 +342,7 @@ private:
         if (!m_items.empty() && m_items.back().processId != pid) {
             m_items.clear();
             m_textAfterCommit = false;
+            ClearSwapLocked();
         }
         // 上屏之后插入过其它字符（如西文态下打了几个字母）：空格已不紧邻上屏文本。
         if (m_textAfterCommit) return;
@@ -295,4 +360,5 @@ private:
     bool m_textAfterCommit = false;     // 上屏之后是否插入过别的透传字符
     std::wstring m_swapText;            // 撤换：下一次热键应上屏的文本（空 = 不上屏）
     DWORD m_swapThread = 0;             // 该文本采集时的前台线程
+    bool m_swapPending = false;         // 已撤回、等探针键取走文本
 };

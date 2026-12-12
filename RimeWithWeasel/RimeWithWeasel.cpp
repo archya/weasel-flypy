@@ -45,7 +45,8 @@ RimeWithWeaselHandler::RimeWithWeaselHandler(UI* ui)
       m_global_ascii_last(false),
       m_show_notifications_time(1200),
       _UpdateUICallback(NULL),
-      m_swap_snapshot_valid(false) {
+      m_swap_snapshot_valid(false),
+      m_swap_probe_request(false) {
   m_ui->InServer() = true;
   rime_api = rime_get_api();
   assert(rime_api);
@@ -300,6 +301,15 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
     return FALSE;
   RimeSessionId session_id = to_session_id(ipc_id);
 
+  // —— 撤换功能第二步：标记 VK_SELECT 探针键 ——
+  // 热键撤回后由 server 注入该键（与 CandidateList.cpp 候选点击同一机制），
+  // 它的 _Respond 才允许把待上屏变量写成 commit=；撤回键 ←/Delete 的
+  // _Respond 必须视而不见，否则新词会上屏到光标原位、随后被撤回删掉。
+  // pipe 线程由 g_api_mutex 串行化，成员无需加锁。
+  m_swap_probe_request =
+      (keyEvent.keycode == ibus::Keycode::Select &&
+       !(keyEvent.mask & ibus::Modifier::RELEASE_MASK));
+
   // —— 撤换功能第一步：采集「本次按键前」的候选 0/1 ——
   // 只有可打印非字母 ASCII 键才可能触发一选/二选/标点上屏：空格(0x20)、
   // 分号(0x3b) 与 half_shape 的标点键都落在 [0x20,0x7e] 内且非字母。
@@ -361,6 +371,18 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
       WeaselUndo::instance().NotePassThroughSpace();
     else
       WeaselUndo::instance().NotePassThroughOther();
+  }
+  // —— 撤换功能：变量只在「真的插入/删除过文本」时失效 ——
+  // 不能复用 NotePassThroughOther()：撤回热键注入的 ←/Delete、以及 VK_SELECT
+  // 探针键(0xff60) 都走那里，却并不改变文本内容，清掉变量会让撤换永远不生效。
+  // 可打印 ASCII（含透传空格）与退格才是文本内容变化；组字态 handled==TRUE
+  // 的空格/选词键不进此分支，不会误清。
+  if (!handled &&
+      !(keyEvent.mask & (ibus::RELEASE_MASK | ibus::CONTROL_MASK |
+                         ibus::ALT_MASK)) &&
+      ((keyEvent.keycode >= 0x20 && keyEvent.keycode <= 0x7e) ||
+       keyEvent.keycode == ibus::Keycode::BackSpace)) {
+    WeaselUndo::instance().InvalidateSwapText();
   }
   // vim_mode when keydown only
   if (!handled && !(keyEvent.mask & ibus::Modifier::RELEASE_MASK)) {
@@ -946,6 +968,13 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
 
   SessionStatus& session_status = get_session_status(ipc_id);
   RimeSessionId session_id = session_status.session_id;
+  // 取用后立即清零：一处请求只对应一次 _Respond，防标志跨调用残留。
+  // 探针键无论有没有真实 commit 都消费一次 pending，避免旧变量残留到下次。
+  const bool probe_request = m_swap_probe_request;
+  m_swap_probe_request = false;
+  std::wstring swap_text;
+  if (probe_request)
+    swap_text = WeaselUndo::instance().TakeSwapCommit();
   RIME_STRUCT(RimeCommit, commit);
   if (rime_api->get_commit(session_id, &commit)) {
     actions.push_back("commit");
@@ -956,10 +985,17 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
     WeaselUndo::instance().Record(raw_commit);
     // 输入统计（A1 起）：记录上屏字符数到统计栈（复用同一落点）
     WeaselStats::instance().Add(raw_commit);
-    // 撤换功能第一步：按本次按键前的候选快照重算待上屏变量。
-    // 本步只写变量、不读它，也不改响应体，行为与改动前逐键一致。
+    // 撤换功能：按本次按键前的候选快照重算待上屏变量。
     _UpdateSwapText(raw_commit);
     rime_api->free_commit(&commit);
+  } else if (!swap_text.empty()) {
+    // 撤换功能第二步：探针键没有真实 commit 时，把变量当作一次 commit 回写。
+    // TSF 的 Committer -> DoEditSession 会把它插入应用（候选点击已在用同一通路）。
+    // 不调 Record()：替换上屏不入撤回栈，因此再按一次热键不会换回来。
+    // 统计按「删掉重打」口径：UndoLast 已 Correct 扣掉原词，这里 Add 新词。
+    actions.push_back("commit");
+    body.append(L"commit=").append(escape_string(swap_text)).append(L"\n");
+    WeaselStats::instance().Add(swap_text);
   }
 
   bool is_composing = false;
