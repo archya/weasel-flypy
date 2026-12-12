@@ -76,6 +76,7 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
                                 bool ignore_app_name = false);
   bool _ShowMessage(weasel::Context& ctx, weasel::Status& status);
   bool _Respond(WeaselSessionId ipc_id, EatLine eat);
+  void _UpdateSwapText(const std::wstring& commit_text);
   void _ReadClientInfo(WeaselSessionId ipc_id, LPWSTR buffer);
   void _GetCandidateInfo(weasel::CandidateInfo& cinfo, RimeContext& ctx);
   void _GetStatus(weasel::Status& stat,
@@ -124,4 +125,9 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   bool m_global_ascii_last;
   int m_show_notifications_time;
   DWORD m_pid;
+  // 撤换功能：本次按键前的候选 0/1 快照。仅「可打印非字母 ASCII 键」的
+  // keydown 时采集，_Respond 比对后立即失效。pipe 线程由 g_api_mutex
+  // 串行化，故无需加锁。
+  std::wstring m_swap_snapshot[2];
+  bool m_swap_snapshot_valid;
 };

@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <deque>
+#include <string>
 #include <vector>
 #include <mutex>
 #include "../WeaselStats/WeaselStats.h"  // A7：撤回时记入纠错统计
@@ -243,6 +244,22 @@ public:
         return m_items.size();
     }
 
+    // —— 撤换功能第一步：只写不读，不改变任何现有行为 ——
+    // 每次上屏由 RimeWithWeaselHandler::_UpdateSwapText 重算：
+    //   一选上屏 -> 二选；二选上屏 -> 一选；标点一选 -> 二选+相应符号；
+    //   自动一选 / 纯标点 / 其它候选 / 鼠标点候选 -> 空串。
+    // 空串时第二步的热键只撤回、不上屏。变量由 pipe 线程写、消息线程读，
+    // 复用 m_mtx；顺带记住采集时的前台线程供热键校验窗口。
+    void SetSwapText(const std::wstring& text) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_swapText = text;
+        m_swapThread = 0;
+        if (!text.empty()) {
+            HWND fg = ::GetForegroundWindow();
+            if (fg) ::GetWindowThreadProcessId(fg, &m_swapThread);
+        }
+    }
+
 private:
     WeaselUndo() = default;
     WeaselUndo(const WeaselUndo&) = delete;
@@ -276,4 +293,6 @@ private:
     bool m_pendingSpace = false;        // 最近一次输入是不是「紧接上屏之后的空格」
     DWORD m_pendingSpaceThread = 0;     // 该空格所在前台线程，撤回时校验
     bool m_textAfterCommit = false;     // 上屏之后是否插入过别的透传字符
+    std::wstring m_swapText;            // 撤换：下一次热键应上屏的文本（空 = 不上屏）
+    DWORD m_swapThread = 0;             // 该文本采集时的前台线程
 };

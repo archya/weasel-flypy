@@ -44,7 +44,8 @@ RimeWithWeaselHandler::RimeWithWeaselHandler(UI* ui)
       m_global_ascii_mode(false),
       m_global_ascii_last(false),
       m_show_notifications_time(1200),
-      _UpdateUICallback(NULL) {
+      _UpdateUICallback(NULL),
+      m_swap_snapshot_valid(false) {
   m_ui->InServer() = true;
   rime_api = rime_get_api();
   assert(rime_api);
@@ -298,6 +299,34 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
   if (m_disabled)
     return FALSE;
   RimeSessionId session_id = to_session_id(ipc_id);
+
+  // —— 撤换功能第一步：采集「本次按键前」的候选 0/1 ——
+  // 只有可打印非字母 ASCII 键才可能触发一选/二选/标点上屏：空格(0x20)、
+  // 分号(0x3b) 与 half_shape 的标点键都落在 [0x20,0x7e] 内且非字母。
+  // 字母键（四码唯一 auto_select）、方向键/功能键(0xffxx)、VK_SELECT 探针
+  // 一律不采集 -> 快照为空 -> 变量置空，热键退化成只撤回。
+  // 不排除 CONTROL_MASK：Ctrl+/（key_binder 绑定 send: 1）仍按一选处理。
+  // pipe 线程由 WeaselServerImpl.cpp 的 g_api_mutex 串行化，成员无需加锁。
+  m_swap_snapshot_valid = false;
+  m_swap_snapshot[0].clear();
+  m_swap_snapshot[1].clear();
+  if (!(keyEvent.mask & ibus::Modifier::RELEASE_MASK) &&
+      keyEvent.keycode >= 0x20 && keyEvent.keycode <= 0x7e &&
+      !((keyEvent.keycode >= 'a' && keyEvent.keycode <= 'z') ||
+        (keyEvent.keycode >= 'A' && keyEvent.keycode <= 'Z'))) {
+    RIME_STRUCT(RimeContext, ctx);
+    if (rime_api->get_context(session_id, &ctx)) {
+      if (ctx.menu.candidates && ctx.menu.num_candidates >= 1 &&
+          ctx.menu.candidates[0].text)
+        m_swap_snapshot[0] = u8tow(ctx.menu.candidates[0].text);
+      if (ctx.menu.candidates && ctx.menu.num_candidates >= 2 &&
+          ctx.menu.candidates[1].text)
+        m_swap_snapshot[1] = u8tow(ctx.menu.candidates[1].text);
+      m_swap_snapshot_valid = !m_swap_snapshot[0].empty();
+      rime_api->free_context(&ctx);
+    }
+  }
+
   Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
                                        expand_ibus_modifier(keyEvent.mask));
   // 输入统计（A1 修正）：ascii 透传的英文/数字/英文标点，Rime 在 ascii_mode 下不 commit，
@@ -853,6 +882,62 @@ inline std::string _GetLabelText(const std::vector<Text>& labels,
   return wtou8(std::wstring(buffer));
 }
 
+// 标点后缀判据：只用「排除法」，不能用 iswalnum/iswpunct —— 默认 C locale 下
+// iswalnum(L'好') 同样返回 0，会把汉字当成标点，令「候选0 是候选1 前缀」时
+// 把「候选1+标点」误判成「候选0+一个含汉字的尾巴」。
+static bool IsPunctTail(const std::wstring& tail) {
+  if (tail.empty())
+    return false;
+  for (wchar_t c : tail) {
+    if ((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') ||
+        (c >= L'a' && c <= L'z'))
+      return false;
+    if (c >= 0x3400 && c <= 0x9fff)  // CJK 扩展A + 统一表意文字
+      return false;
+    if (c >= 0xf900 && c <= 0xfaff)  // CJK 兼容表意文字
+      return false;
+    if (c >= 0x3040 && c <= 0x30ff)  // 假名
+      return false;
+    if (c >= 0xac00 && c <= 0xd7af)  // 谚文
+      return false;
+    if (c >= 0xd800 && c <= 0xdfff)  // 代理对（emoji 等）
+      return false;
+    if (c < 0x20 || c == 0x7f || c == L' ' || c == 0x3000)
+      return false;  // 控制符与空白
+  }
+  return true;
+}
+
+// 撤换功能第一步：由「本次按键前候选 0/1 快照」与本次 commit 文本比对，
+// 重算下一次撤换应上屏的文本。四种上屏模式：
+//   自动一选(字母键) -> 无快照 -> 空
+//   空格一选         -> commit == 候选0 -> 候选1
+//   标点一选         -> commit == 候选0 + 纯标点 -> 候选1 + 同一标点
+//   分号二选         -> commit == 候选1 -> 候选0
+// 其余（纯标点、数字键选其它候选、鼠标点候选、方向键高亮后标点）一律置空。
+// 每次上屏都重算，未命中即清空，避免把上一次的二选打到错误位置。
+void RimeWithWeaselHandler::_UpdateSwapText(const std::wstring& commit_text) {
+  const std::wstring& c0 = m_swap_snapshot[0];
+  const std::wstring& c1 = m_swap_snapshot[1];
+  std::wstring result;
+  if (m_swap_snapshot_valid && !c0.empty()) {
+    if (commit_text == c0) {
+      result = c1;  // 空格一选（含 Ctrl+/ 绑定的一选；无二选时自然为空）
+    } else if (!c1.empty() && commit_text == c1) {
+      result = c0;  // 分号二选
+    } else if (!c1.empty() && commit_text.size() > c0.size() &&
+               commit_text.compare(0, c0.size(), c0) == 0) {
+      const std::wstring tail = commit_text.substr(c0.size());
+      if (IsPunctTail(tail))
+        result = c1 + tail;  // 标点一选：二选 + 相应符号
+    }
+  }
+  WeaselUndo::instance().SetSwapText(result);
+  m_swap_snapshot_valid = false;
+  m_swap_snapshot[0].clear();
+  m_swap_snapshot[1].clear();
+}
+
 bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   std::wstring body;
   body.reserve(4096);
@@ -864,12 +949,16 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   RIME_STRUCT(RimeCommit, commit);
   if (rime_api->get_commit(session_id, &commit)) {
     actions.push_back("commit");
-    std::wstring commit_text_w = escape_string(u8tow(commit.text));
+    std::wstring raw_commit = u8tow(commit.text);
+    std::wstring commit_text_w = escape_string(raw_commit);
     body.append(L"commit=").append(commit_text_w).append(L"\n");
     // 撤回功能第一步：记录上屏字符数（不区分中/英/数/符，全部压栈；读的是原始 commit.text 长度）
-    WeaselUndo::instance().Record(u8tow(commit.text));
+    WeaselUndo::instance().Record(raw_commit);
     // 输入统计（A1 起）：记录上屏字符数到统计栈（复用同一落点）
-    WeaselStats::instance().Add(u8tow(commit.text));
+    WeaselStats::instance().Add(raw_commit);
+    // 撤换功能第一步：按本次按键前的候选快照重算待上屏变量。
+    // 本步只写变量、不读它，也不改响应体，行为与改动前逐键一致。
+    _UpdateSwapText(raw_commit);
     rime_api->free_commit(&commit);
   }
 
