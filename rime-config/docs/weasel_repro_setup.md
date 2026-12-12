@@ -669,7 +669,7 @@ translator:
 | 3. 标点一选上屏（`AutoCommitPunct` 提交「一选+标点」） | 二选 + 同标点 |
 | 4. 分号二选上屏 | 一选 |
 
-变量为空时**只撤回、不注入探针键**；消费后立即清空，替换上屏不入撤回栈（明确不做连按）。`Ctrl+/`（绑定 `send: 1`）因同属可打印非字母键，顺带按模式 2 支持。
+变量为空时**只撤回、不注入探针键**；消费后立即清空。替换上屏以**新文本长度**重新压入撤回栈（原项已被 `UndoLast` 弹掉），保证紧接着 `Alt+\`` 能按新长度准确撤回；但传 `reopen_swap=false` 不再开放撤换机会（明确不做连按）。`Ctrl+/`（绑定 `send: 1`）因同属可打印非字母键，顺带按模式 2 支持。
 
 **一次上屏只给撤换一次机会**：`WeaselUndo::m_swapAvailable` 是「最近一次上屏尚未被撤换/撤回处理」的一次性闸门，`Record()` 置位、`ConsumeSwapChance()`（撤换热键入口）原子取用并清零；用掉后热键**完全不动作**，不撤回、不注入探针、不清候选框。`Alt+\`` 普通撤回也会把机会作废；下一次上屏才重新置位。这样连续按热键不会把撤回栈里更早的上屏项逐个删掉。
 
@@ -695,6 +695,10 @@ translator:
 SAS 修好后复测，四种上屏模式按热键**一律只有撤回、没有新内容上屏**。根因不在探针键或时序，而在 `WeaselUndo::SetSwapText()` 把窗口标识存错了：`::GetWindowThreadProcessId(fg, &m_swapThread)` 的**返回值才是线程 ID**，第二个参数输出的是**进程 ID**；而 `ArmSwap()` 用 `::GetWindowThreadProcessId(fg, nullptr)` 取**线程 ID** 与 `m_swapThread` 比较，不等就 `ClearSwapLocked()` 并返回 false。pid 与 tid 数值几乎必然不等 → `ArmSwap()` 恒失败 → 不注入 `VK_SELECT` → 只剩撤回。该写法类型完全合法（都是 `DWORD*`），编译器不会给任何提示，故能潜伏到人工实测。
 
 定位手法（零插桩）：用 `C:\tmp\probe_swap_chain.py` 之类的离线探针 `ctypes.CDLL("output/rime.dll")`，复刻 `ProcessKeyEvent` 的采集闸门与 `_UpdateSwapText` 比对，先证实四种模式的变量都算对（`anui` + 空格→`暗示`、+ `,`→`暗示，`、+ `;`→`按时`，字母键→空），且 `process_key(0xFF60)` 返回 `handled=False`；则故障必在「变量→探针键」之间，逐段核对热键侧状态即可。修复只改 `SetSwapText()`：用返回值赋 `m_swapThread`，pid 另用临时变量丢弃。
+
+### 踩坑（2026-12-12 四测）：换完按 Alt+` 撤不掉替换后的词
+
+一次性闸门修好后，替换上屏仍不调 `Record()`：原栈顶已被 `UndoLast` 弹掉，栈里只剩更早的上屏项，于是 `Alt+\`` 会**按旧长度删掉更早的词**，而不是刚换上的词。修复：`Record(text, reopen_swap)` 加开关，探针分支调 `Record(swap_text, false)` —— 按**新文本长度**压栈（字符数、码点数与前台线程都取替换后的实际值），保证紧接的撤回准确；`reopen_swap=false` 使一次性闸门不被重新打开，连按语义不变。统计仍是 `UndoLast` 的 `Correct` + 这里的 `Add`，`Record()` 本身不重复计数。
 
 ### 踩坑（2026-12-12 三测）：换完再按会继续撤回更早的上屏
 

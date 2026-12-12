@@ -991,10 +991,13 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   } else if (!swap_text.empty()) {
     // 撤换功能第二步：探针键没有真实 commit 时，把变量当作一次 commit 回写。
     // TSF 的 Committer -> DoEditSession 会把它插入应用（候选点击已在用同一通路）。
-    // 不调 Record()：替换上屏不入撤回栈，因此再按一次热键不会换回来。
+    // 替换上屏按【新文本长度】重新压入撤回栈：UndoLast 已弹掉原词，若这里不记，
+    // Alt+` 会按更早的项（或空栈）删，且长度也不对。reopen_swap=false 使机会不再开，
+    // 故换完再按热键仍不动作（不做连按）。
     // 统计按「删掉重打」口径：UndoLast 已 Correct 扣掉原词，这里 Add 新词。
     actions.push_back("commit");
     body.append(L"commit=").append(escape_string(swap_text)).append(L"\n");
+    WeaselUndo::instance().Record(swap_text, /*reopen_swap=*/false);
     WeaselStats::instance().Add(swap_text);
   }
 

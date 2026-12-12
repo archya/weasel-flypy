@@ -20,7 +20,8 @@
 //
 // 「撤换」= 撤回 + 上屏另一候选：每次上屏算出 m_swapText（一选->二选、二选->一选、
 // 标点一选->二选+同符号；其余情况为空），热键先撤回再把它以 commit= 交给 TSF 上屏。
-// 变量消费后即清，替换上屏不入撤回栈（不做「一次上屏重复多次按」）。
+// 变量消费后即清；替换上屏以【新文本长度】重新压入撤回栈（原项已被 UndoLast 弹掉），
+// 使 Alt+` 能按新长度准确撤回；但不重新开放撤换机会（不做「一次上屏重复多次按」）。
 // m_swapAvailable 是「最近一次上屏尚未被撤换/撤回处理」的一次性闸门：一次上屏只给
 // 撤换热键一次机会，用掉后热键完全不动作。否则栈里更早的上屏项会被连续热键逐个撤回。
 //
@@ -47,7 +48,9 @@ public:
     // 第一步：记录一次上屏，压入栈（不区分中/英/数/符，全部记录）
     // 纯空格（半角空格 / 全角空格 U+3000）不单独占一格栈：它只是「刚输入空格」，
     // 撤回时和它之前那次上屏一起删；单独撤回一个空格对用户没有意义。
-    void Record(const std::wstring& text) {
+    // reopen_swap：正常上屏重新开放一次撤换机会；撤换的替换上屏传 false，
+    //   否则换完又能再换（连按）。替换文本按自己的长度压栈，Alt+` 才能准确删掉它。
+    void Record(const std::wstring& text, bool reopen_swap = true) {
         std::lock_guard<std::mutex> lk(m_mtx);
         DWORD tid = 0, pid = 0;
         HWND fg = ::GetForegroundWindow();
@@ -80,7 +83,7 @@ public:
         // 新的上屏之后，光标重新紧邻上屏文本；之前的空格不再「刚刚输入」。
         m_pendingSpace = false;
         m_textAfterCommit = false;
-        m_swapAvailable = true;  // 新上屏给撤换热键一次（且仅一次）机会
+        m_swapAvailable = reopen_swap;  // 替换上屏不重开撤换机会（避免连按）
     }
 
     // Rime 未处理的空格（TSF 放行、应用直接插入）：记为「刚输入空格」。
@@ -312,7 +315,8 @@ public:
     // 不能再退回 UndoLast() 普通撤回，否则撤回栈里更早的上屏项会被连续热键逐个删掉
     // （表现为「换完再按会撤回」「7 次上屏连按 = 1 次撤换 + 6 次撤回」）。
     // 上屏后又插入过其它透传字符时也拒绝：光标已不紧邻上屏文本，撤回会删错位置。
-    // 新的一次上屏由 Record() 重新置位；Alt+` 普通撤回则把机会作废。
+    // 新的普通上屏由 Record()（reopen_swap=true）重新置位；替换上屏传 false 不重开，
+    // Alt+` 普通撤回也会把机会作废。
     bool ConsumeSwapChance() {
         std::lock_guard<std::mutex> lk(m_mtx);
         const bool ok = m_swapAvailable && !m_textAfterCommit;
