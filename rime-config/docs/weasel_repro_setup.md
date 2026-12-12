@@ -690,6 +690,8 @@ translator:
 
 **编译验证（2026-12-12，agent 执行）**：按「先提交再编译」避开版本戳陷阱，编译前把旧 exe 挪入 `output/_stale/` 规避 LNK1104；`unset` 大小写重复代理变量后 `cmd //c "build.bat weasel"`，日志 `output/build_verify_20261212_step2.log` 两轮 **0 错误**（存量警告 26 / 2，本次改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.85.df03c31`。`WeaselServer.exe` 2,439,168 → **2,440,704 B / 14:47:15**，PDB 含 `ArmSwap` / `TakeSwapCommit` / `InvalidateSwapText` / `InjectSwapProbeKey` / `m_swap_probe_request`，`RimeWithWeasel.cpp` 与 `WeaselServerApp.cpp` 两平台均实际重编。编译后 `/q` 重启服务：PID 9060 / 14:50:43，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。`WeaselUndo.h` 与 `RimeWithWeasel.h` 只被 server 侧（及 `test/TestWeaselIPC`）引用，**System32/SysWOW64 的 DLL 无需覆盖**。
 
+**SAS 修复后的重编（提交 `085db0e`）**：同样先提交再编译、编译前 `/q` 并挪走旧 exe；日志 `output/build_verify_20261212_sasfix.log` 两轮 **0 错误**（存量警告 26 / 2，改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.87.085db0e`。exe 2,440,704 → **2,441,216 B / 16:11:14**，PDB 含 `DoSwap` / `g_swap_pending` / `kSwapMaxPolls`，`WeaselServerApp.cpp` 两平台均实际重编；`/q` 后重启服务 PID 7320 / 16:13:40，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。DLL 仍无需覆盖。
+
 > 编译只能证明代码进了二进制，**功能仍需人工实测**：记事本打重码四码 → 空格选一选 → `Ctrl+Alt+H` 应变二选；`,` 标点一选 → 变「二选+，」；分号二选 → 变一选；四码唯一上屏 → 只撤回；换完再按一次 → 不再换回；空格后打字母／换窗口 → 不乱删不乱插。
 
 **回滚**：`git revert df03c31` 后再 `git revert 3b8a6c9`，重新 `build.bat weasel`、重启服务即可；配置零改动，快照与 `build/` 副本无需刷新。
