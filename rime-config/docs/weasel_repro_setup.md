@@ -658,6 +658,38 @@ translator:
 
 定位方法（可复用）：用 `rc.exe` 把同一对话框写成 `.rc` 编成资源 DLL，`FindResourceW(hmod, MAKEINTRESOURCE(1), MAKEINTRESOURCE(5))`（**RT_DIALOG=5**，不是 4）取字节逐字段走查，与自己的流逐字比对；再把自建模板 dump 成二进制由 Python 独立解析，要求「控件数 == cdit、字节精确消费、每个 cb=0」。视觉验收用 `output/verify_tools/stats_delete_test/preview_dialog.cpp`（显示对话框 + `PrintWindow(PW_RENDERFULLCONTENT)` + 屏幕 BitBlt 存 BMP）。另注：`ffc67fe` 的 `LPCDLGTEMPLATE` 强转只解决 C2664 编译错误，与本次运行期失败无关。
 
+## 十四、Ctrl+Alt+H 撤换（2026-12-12，源码级）
+
+**功能**：热键先执行撤回，再把「另一候选」直接上屏。变量在每次上屏时重算，只覆盖实际使用的四种上屏模式：
+
+| 上屏模式 | 变量值 |
+|---|---|
+| 1. 四码唯一自动上屏 | 空 |
+| 2. 空格一选上屏 | 二选 |
+| 3. 标点一选上屏（`AutoCommitPunct` 提交「一选+标点」） | 二选 + 同标点 |
+| 4. 分号二选上屏 | 一选 |
+
+变量为空时**只撤回、不注入探针键**；消费后立即清空，替换上屏不入撤回栈，因此换完再按一次不会换回来（明确不做连按）。`Ctrl+/`（绑定 `send: 1`）因同属可打印非字母键，顺带按模式 2 支持。
+
+**原理（两个提交，分两步编译）**
+
+1. `3b8a6c9` 采集与比对，行为零改动：`RimeWithWeaselHandler::ProcessKeyEvent` 开头仅对 keydown 且 `keycode ∈ [0x20,0x7e]` 非字母键用 `get_context` 存「按键前候选 0/1」到本次请求的局部快照（字母 auto_select、方向键 `0xffxx`、探针键均不采集）；`_Respond` 的 `get_commit` 里 `_UpdateSwapText()` 用 `commit.text` 比对：`==cand0`→`cand1`、`==cand1`→`cand0`、`cand0+纯标点`→`cand1+同标点`、其余→空。标点尾巴用 `IsPunctTail()` 排除法判定——**不能用 `iswalnum`/`iswpunct`**，默认 C locale 下 `iswalnum(L'好')` 也是 0，会把汉字当标点。
+2. `df03c31` 热键与上屏：`WeaselServerApp.cpp` 注册 `Ctrl+Alt+H`（非 SAS），`WM_HOTKEY` 分支调 `UndoLast(..., preserve_swap=true)` → `ArmSwap()` 成功才注入 `VK_SELECT` 探针；`_Respond` 仅在该探针键无真实 commit 时把变量写成 `commit=` 并 `WeaselStats::Add`，**不调 `Record()`**。
+
+**为什么用探针键**：消息线程不能同步调 librime／等 pipe（`g_api_mutex` 在 pipe 线程，且它会回调 UI 回消息线程，互等），pipe 线程也不能 `SendInput`（撤回键同步触发 TSF → IPC → 同一 pipe 线程忙等 → 死锁）。`VK_SELECT` 是 `WeaselTSF/CandidateList.cpp:389-399` 候选点击长期在用的现成通路：TSF 收键 → 同步问 server → `_Respond` 回写 `commit=` → `Deserializer` 的 `Committer` → `_UpdateComposition` → `DoEditSession` 插文本。时序靠**前台线程消息队列 FIFO**：撤回键与探针键依次入队，每个键的 `_ProcessKeyEvent` 都同步等 server 响应，故探针的 `_Respond` 必晚于全部撤回键。
+
+**关键陷阱：变量失效不能挂在 `NotePassThroughOther()` 上**。撤回热键注入的 `←`/`Delete`、以及 `VK_SELECT` 探针键都会走那条透传分支，但它们不改变文本内容；若在那里清变量，撤换永远不生效。因此失效判定收窄为 `ProcessKeyEvent` 里「透传了可打印 ASCII（含空格）或退格」，与统计分支同口径。另外只有 `m_swap_probe_request` 为真（探针键 keydown）的 `_Respond` 才允许 `TakeSwapCommit()`，否则撤回键自己的 `_Respond` 会抢先把新词上屏到光标原位、随后被撤回删掉。取完即清，防 `OnTestKeyDown`/`OnKeyDown` 对同一次物理键双发。
+
+**边界**：换窗口／换程序（进程清栈、线程校验）、撤回失败、上屏后又打了字母／回车／退格／透传空格、每次未命中比对的新上屏，都会清空变量并退化成「只撤回」；四码唯一自动上屏无第二候选、纯标点、第三候选、鼠标点候选、方向键高亮后标点上屏均存空。空格连带撤回与撤换互斥（透传空格会使变量失效，热键只做撤回）。撤回中和前缀补 `VK_H` keyup，否则探针键会带 Ctrl+Alt。**Chromium contentEditable 仍是撤回功能的盲区**：合成键被过滤但 TSF commit 能成功，可能出现「没删掉却插了新词」。
+
+**编译验证（2026-12-12，agent 执行）**：按「先提交再编译」避开版本戳陷阱，编译前把旧 exe 挪入 `output/_stale/` 规避 LNK1104；`unset` 大小写重复代理变量后 `cmd //c "build.bat weasel"`，日志 `output/build_verify_20261212_step2.log` 两轮 **0 错误**（存量警告 26 / 2，本次改动文件零警告），退出码 0，版本戳 `PRODUCT_VERSION=0.17.4.85.df03c31`。`WeaselServer.exe` 2,439,168 → **2,440,704 B / 14:47:15**，PDB 含 `ArmSwap` / `TakeSwapCommit` / `InvalidateSwapText` / `InjectSwapProbeKey` / `m_swap_probe_request`，`RimeWithWeasel.cpp` 与 `WeaselServerApp.cpp` 两平台均实际重编。编译后 `/q` 重启服务：PID 9060 / 14:50:43，路径 `output\WeaselServer.exe`，晚于 exe 生成时间。`WeaselUndo.h` 与 `RimeWithWeasel.h` 只被 server 侧（及 `test/TestWeaselIPC`）引用，**System32/SysWOW64 的 DLL 无需覆盖**。
+
+> 编译只能证明代码进了二进制，**功能仍需人工实测**：记事本打重码四码 → 空格选一选 → `Ctrl+Alt+H` 应变二选；`,` 标点一选 → 变「二选+，」；分号二选 → 变一选；四码唯一上屏 → 只撤回；换完再按一次 → 不再换回；空格后打字母／换窗口 → 不乱删不乱插。
+
+**回滚**：`git revert df03c31` 后再 `git revert 3b8a6c9`，重新 `build.bat weasel`、重启服务即可；配置零改动，快照与 `build/` 副本无需刷新。
+
+---
+
 ## 附录：本机当前状态（记录于 2026-11-30）
 
 > 本节为 11-30 的历史快照；当前 HEAD、二进制版本与部署状态见 §十二「编译验证」。
